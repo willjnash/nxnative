@@ -32,17 +32,17 @@ targets:
         CFBundleDisplayName: ${DM_DISPLAY_NAME}   # the game name in the base NSP (set by build_ipa.sh)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         CFBundleShortVersionString: $(MARKETING_VERSION)
-        UILaunchStoryboardName: ""
+        UILaunchScreen: {}
         UIFileSharingEnabled: true          # Documents (log.txt, saves) visible in the Files app
         LSSupportsOpeningDocumentsInPlace: true
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationLandscapeRight
           - UIInterfaceOrientationLandscapeLeft
-        UISupportedInterfaceOrientations~ipad:   # all four, as an iPad app without UIRequiresFullScreen (deprecated in iOS 26, ignored by iPadOS 27) declares them: its window can be resized. front_ios.m's root view controller still asks for landscape, and the picture fits 16:9 into any window
-          - UIInterfaceOrientationLandscapeRight
-          - UIInterfaceOrientationLandscapeLeft
+        UISupportedInterfaceOrientations~ipad:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeRight
+          - UIInterfaceOrientationLandscapeLeft
         UIStatusBarHidden: true
         UIViewControllerBasedStatusBarAppearance: false
         LSApplicationCategoryType: ${DM_APP_CATEGORY}   # game profile app_category
@@ -54,14 +54,14 @@ targets:
           - ProfileName: ExtendedGamepad
         CADisableMinimumFrameDurationOnPhone: true
         UIApplicationSceneManifest:
-          UIApplicationSupportsMultipleScenes: false   # one app window; the TV's scene below is a role of its own, not a second window
+          UIApplicationSupportsMultipleScenes: false
           UISceneConfigurations:
             UIWindowSceneSessionRoleApplication:
               - UISceneConfigurationName: Default
                 UISceneDelegateClassName: SceneDelegate
-            UIWindowSceneSessionRoleExternalDisplayNonInteractive:   # a TV (USB-C / HDMI or AirPlay): the game's picture goes there and the phone keeps the controls (front_ios.m TVSceneDelegate). iOS 26 connects it through this; iOS 27 only through front_ios_tv_offer's scene accessory
+            UIWindowSceneSessionRoleExternalDisplayNonInteractive:   # a TV by cable or AirPlay: the game's picture goes there, the phone keeps the pad (front_ios.m DmTVSceneDelegate)
               - UISceneConfigurationName: TV
-                UISceneDelegateClassName: TVSceneDelegate
+                UISceneDelegateClassName: DmTVSceneDelegate
     settings:
       PRODUCT_BUNDLE_IDENTIFIER: ${DM_BUNDLE_ID}
       PRODUCT_NAME: DmIOS
@@ -83,6 +83,7 @@ targets:
       OTHER_CFLAGS: $(inherited) -mcpu=apple-a18   # The host assembly contains LSE atomic instructions, which the default baseline does not accept
       CLANG_ENABLE_OBJC_ARC: YES
       SWIFT_VERSION: "5.0"                         # Launcher.swift (SwiftUI)
+      SWIFT_OBJC_BRIDGING_HEADER: Sources/DmIOS-Bridging-Header.h   # CloudSaves.h (the cloud-save folder pick)
       DEBUG_INFORMATION_FORMAT: dwarf
       GCC_WARN_INHIBIT_ALL_WARNINGS: YES
 schemes:
