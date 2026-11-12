@@ -325,6 +325,20 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Check:** a replay of a route past the castle town wall, counting single-frame dips of a per-frame luminance grid, each checked by picture: 4-5 flagged per run before (2-4 at the wall's streaming steps), 0 after (PR #2022); `t_pool_chunks` checks which registrations keep the mark, `t_pool_seen_replace` the replacement's pixels in the first table with the walk's room at 0 (a live replacement, one after Finalize, one for an ID whose texture waited for the read budget).
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) (a player's recording, M4 Pro, macOS 27.0.1).
 
+### A cube and a 2D array over the same storage
+
+- **Symptom:** a game's environment lighting has its reflections but no diffuse light: glossy surfaces look like chrome reflecting the sky, and their own colours barely show (WRC Generations' cars in its menus and on the phone in stages). The irradiance cube the lighting samples comes out near black, and `texraw <serial>:<level>` (`DM_CTL`) shows the radiance cube it is made from bright at level 0 and all zeros at levels 1 and down.
+- **Cause:** NVN textures are descriptions of memory, and a game can describe the same bytes as a cube and as a 2D array of 6 layers. WRC Generations renders each light probe into a cube (128x128, 6 levels, ser 1711) and writes its prefiltered levels 1-5 with a compute shader through a 2D array over the same storage (ser 1712); the irradiance is convolved from those levels. The host shared one Metal texture only between identical descriptions (and sRGB / linear pairs), so the 2D array was a Metal texture of its own, and the cube kept zeros below level 0.
+- **Fix:** `tex_mtl` (`nvn_mtl.m`) makes a texture that differs from a shared texture only by its target, among 2D array, cube and cube array, with the same layers, a Metal view of it with its own type (`newTextureViewWithPixelFormat:textureType:levels:slices:`; checked on Metal both ways, a write through one read through the other), as it does for an sRGB partner.
+- **Found on:** [WRC Generations](../../dm/games/0100041018810000/README.md).
+
+### A BC texture written through an uncompressed texture over its storage
+
+- **Symptom:** whatever the game compresses at run time stays empty or black: a game that encodes its light probes into BC6H shows surfaces that its environment lighting lights (WRC Generations' cars) black, while the G-buffer holds them; `DM_NVN_TEXRAW` shows the compressed texture all zeros while the compute shader's output holds the blocks.
+- **Cause:** a compute shader can compress at run time by writing each 4x4 block as one pixel of an uncompressed texture (RGBA32_UI for the 16-byte blocks of BC6H / BC7 / BC2 / BC3 / BC5, a 64-bit format for BC1 / BC4) over the same storage as the BC texture the game then reads: on NVN the two are one set of bytes. Metal has no view between a compressed and an uncompressed format, so the host made two Metal textures over the shared storage, and the BC one never saw the blocks. WRC Generations' encoder (`6dfbb18e6b553e3b`) writes a probe cube's blocks through a 2D array of 6 layers (32x32 RGBA32_UI, 6 levels) and copies the levels of the BC6H cube made over the same bytes (128x128, 6 levels) into its 64-cube probe array; it also compresses 512x512 BC1 / BC3 textures this way.
+- **Fix:** before a copy reads a BC texture, `bc_twin_sync` (`nvn_mtl.m`) looks in the shared-storage table for an uncompressed texture at the same pool and offset with one pixel per block (the same bytes per block, the block grid's size, the same layers and levels; the target may differ, a 2D array of 6 for a cube), takes the one shaders wrote last (`imgw_note`, recorded at each image binding), and copies the copied level's blocks of every layer into the BC texture through a staging buffer, as a draw into a BC texture does. **Open:** a BC texture sampled directly, not copied, still reads its own Metal texture.
+- **Found on:** [WRC Generations](../../dm/games/0100041018810000/README.md): its light probes (BC6H 128x128 and 32x32 cubes into the 64-cube arrays) and four 512x512 BC1 / BC3 textures.
+
 ## Render targets, passes and clears
 
 ### A streamed texture's first read drew its surface dark for one frame
@@ -1469,6 +1483,13 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Cause:** every encoder end goes through `m4_end`, which called `gp_end` for any encoder, including the upload, diagnostics and present encoders, which are not profiled. `gp_end` closed whichever main-command-buffer encoder `gp_begin` had last opened and sent its end stamp to the encoder it was given. An upload flush inside a profiled draw pass sent the render encoder's timestamp selector to the upload compute encoder (the abort); where the kinds matched, the pass lost its own end stamp.
 - **Fix:** `gp_begin` records the encoder it stamped, and `gp_end` ignores any other encoder, so the open pass keeps its label until its own end.
 - **Found on:** [The Legend of Zelda: Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md) with `DM_NVN_GPUPROF=every:300` on the Mac (issue #531; one run in four, about frame 23,000). `t_gpuprof` ends an upload encoder inside a profiled pass; it runs in CPU CI. Not rerun in the game.
+
+### A 2D texture copied into a slice of a 3D texture
+
+- **Symptom:** `[RED] texture→texture copy case not implemented: 32x32x1→32x32x1 flags 0 format 115→115 3D 0→1`, and the scene the game grades through a 3D colour table draws black under its HUD.
+- **Cause:** the texture copy handled 3D into 3D (the origin's z) and 2D or array into 2D or array (the slice), but not one of each. WRC Generations builds its 32x32x32 RGBA16F colour grading table from 32 copies of a 32x32 2D texture, one per depth slice (the destination's z offset); with them left out the table stayed 0, and the graded scene was 0.
+- **Fix:** `copy_t2t` copies layer by layer: a 3D side takes the layer as the origin's z, a 2D or array side as the slice (a Metal blit takes either; checked under the API validation layer).
+- **Found on:** [WRC Generations](../../dm/games/0100041018810000/README.md).
 
 ## Conditional rendering and queries
 
