@@ -25,6 +25,8 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 | Now → goal | Patch | Purpose | Status | Evidence | Games | Where | Why |
 |---|---|---|---|---|---|---|---|
+| `build` → `engine` | enkiTS sleep / wake: atomic update + dmb ish before the load that decides | race | gap | judgement | 1 | [WRC Generations - The FIA WRC Official Game](../../dm/games/0100041018810000/README.md) | a store-buffering race in the game's task scheduler; an engine rule would match enkiTS's WaitForNewTasks / wake shapes in any module, not done yet (open) |
+| `build` → `game` | four 1 GB engine arenas to 256 MB each | address space | gap | judgement | 1 | [WRC Generations - The FIA WRC Official Game](../../dm/games/0100041018810000/README.md) | Kylotonn's own arena layout in main; the cause, an iPhone's address space, is a platform limit |
 | `build` → `game` | frame limiter 30 → 60 fps and the 1/60 update step | frame rate | gap | judgement | 1 | [DARK SOULS: REMASTERED](../../dm/games/01004AB00A260000/README.md) | the game's own limiter constant and fixed step |
 | `build` → `game` | frame limiter spin: its branch back cut | frame rate | gap | judgement | 1 | [Need For Speed™ Hot Pursuit Remastered](../../dm/games/010029B0118E8000/README.md) | the engine's own spin limiter; a function-matched rule could carry it over the game's updates |
 | `build` → `game` | frame step floor 2 → 1 vsync, and its frame step | frame rate | gap | judgement | 1 | [Paper Mario: The Thousand-Year Door](../../dm/games/0100ECD018EBE000/README.md) | the game's own clock floor and step; MATCH_CUTS and MATCH_FRAME_STEP could carry the cut and the stub, both near the step's function (main+0x2e7750; one function not checked yet) |
@@ -85,6 +87,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [The Legend of Zelda: Link's Awakening](#the-legend-of-zelda-links-awakening) | 1 | 0 | 0 | 0 | 0 | `build` → `game` |
 | [The Legend of Zelda: Ocarina of Time](#the-legend-of-zelda-ocarina-of-time) | 0 | 0 | 2 | 3 | 0 | `game` ×5 |
 | [The Legend of Zelda: Tears of the Kingdom](#the-legend-of-zelda-tears-of-the-kingdom) | 0 | 0 | 9 | 0 | 0 | `game` |
+| [WRC Generations - The FIA WRC Official Game](#wrc-generations---the-fia-wrc-official-game) | 16 | 0 | 0 | 0 | 0 | `build` → `game`, `build` → `engine` |
 | [Xenoblade Chronicles 3](#xenoblade-chronicles-3) | 6 | 0 | 0 | 0 | 0 | `build` → `game` |
 | [Xenoblade Chronicles X: Definitive Edition](#xenoblade-chronicles-x-definitive-edition) | 6 | 0 | 1 | 1 | 0 | `game` ×2 |
 
@@ -624,6 +627,31 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **`game`**, frame rate, at goal, checked: 1.4.3 main: one function of each fingerprint; the rule rewrites it byte-identical to its former build entry (2026-11-09): 60 fps frame step and render scale. The game's own timing object, found by its six functions' fingerprints on any build that keeps them; no engine sibling shares the code (BotW, SMO, MK8D, ACNH, Splatoon 2 / 3, Kirby, Mario Party, Ocarina, Smash, Metroid Dread, Origami King: no exact match, 2026-11-09)
 
 - **function-matched frame step** (`main` of builds without FRAME_STEP): 60 fps frame step and render scale: a function of 0x298 bytes, `+0x18` in it; game step reader 1, a function of 0x358 bytes, `+0x34`, `+0x4c` in it; game step reader 2, a function of 0x81c bytes, `+0x4c`, `+0x58` in it; menu fade, a function of 0x3bc bytes, `+0x130` in it; swapchain argument, a function of 0x8bc bytes, `+0x1a4` in it; view render size, a function of 0x1f8 bytes, `+0x9c`, `+0x15c` in it
+
+### WRC Generations - The FIA WRC Official Game
+
+[WRC Generations - The FIA WRC Official Game](../../dm/games/0100041018810000/README.md), `0100041018810000`, [patches.py](../../dm/games/0100041018810000/patches.py).
+
+- **`build` → `game`**, address space, gap, judgement: four 1 GB engine arenas to 256 MB each. Kylotonn's own arena layout in main; the cause, an iPhone's address space, is a platform limit
+- **`build` → `engine`**, race, gap, judgement: enkiTS sleep / wake: atomic update + dmb ish before the load that decides. A store-buffering race in the game's task scheduler; an engine rule would match enkiTS's WaitForNewTasks / wake shapes in any module, not done yet (open)
+
+- **1.2.2 `main`** `b8be1cfa…` ([patches.py:13](../../dm/games/0100041018810000/patches.py#L13))
+  - cut `+0x10d0cd8`: arena 0 reserve: 1 GB to 256 MB
+  - cut `+0x10d0ce4`: arena 1 reserve: 1 GB to 256 MB
+  - cut `+0x10d0cf0`: arena 2 reserve: 1 GB to 256 MB
+  - cut `+0x10d0cfc`: arena 3 reserve: 1 GB to 256 MB
+  - cut `+0xfcd730`: scheduler sleep: mov w9, #1 (was ldaxr w8, [x21])
+  - cut `+0xfcd734`: scheduler sleep: ldaddal w9, w8, [x21] (waiting count + 1)
+  - cut `+0xfcd738`: scheduler sleep: dmb ish before the pipe loads
+  - cut `+0xfcd73c`: scheduler sleep: nop (was the retry cbnz)
+  - cut `+0xfcdf4c`: scheduler add: ldaddal w8, w9, [x22] (task set count + added; w9 = the old count, as the loop left it)
+  - cut `+0xfcdf50`: scheduler add: dmb ish before the waiting-count load
+  - cut `+0xfcdf54`: scheduler add: nop (was stlxr)
+  - cut `+0xfcdf58`: scheduler add: nop (was the retry cbnz)
+  - cut `+0xfcdf80`: scheduler wake: mov w9, #-1 (was ldaxr w8, [x20])
+  - cut `+0xfcdf84`: scheduler wake: ldaddal w9, w8, [x20] (task counter - 1)
+  - cut `+0xfcdf88`: scheduler wake: dmb ish before the waiting-count load
+  - cut `+0xfcdf8c`: scheduler wake: nop (was the retry cbnz)
 
 ### Xenoblade Chronicles 3
 

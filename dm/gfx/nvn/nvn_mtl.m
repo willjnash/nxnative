@@ -2943,8 +2943,18 @@ static BOOL obj_is_tex(id object) {
     return is_texture;
 }
 
-static int g_red_once[175];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
+static int g_red_once[176];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
 #define RED_ONCE(k, ...) do { _Static_assert((k) < sizeof g_red_once / sizeof *g_red_once, "a RED_ONCE key past g_red_once: raise its size"); if (!g_red_once[k]++) MLOG("[RED] " __VA_ARGS__); } while (0)
+// The Metal textures shaders last wrote as images (base textures, the last 64), with the order of the writes: bc_twin_sync takes the twin a shader wrote last, of the uncompressed
+// textures over a BC texture's storage (WRC Generations' encoder writes a cube's blocks through a 2D array; the cube made over the same bytes is never written). Encoding thread only
+static struct { const void *t; uint64_t seq; } g_imgw[64]; static uint64_t g_imgw_seq; static unsigned g_imgw_next;
+static const void *imgw_base(id<MTLTexture> t) { id<MTLTexture> b = t; while (b.parentTexture) b = b.parentTexture; return (__bridge const void *)b; }
+static void imgw_note(id<MTLTexture> t) {
+    if (!t) return; const void *p = imgw_base(t);
+    for (int i = 0; i < 64; i++) if (g_imgw[i].t == p) { g_imgw[i].seq = ++g_imgw_seq; return; }
+    g_imgw[g_imgw_next++ % 64] = (__typeof__(g_imgw[0])){p, ++g_imgw_seq};
+}
+static uint64_t imgw_seq(id<MTLTexture> t) { const void *p = imgw_base(t); for (int i = 0; i < 64; i++) if (g_imgw[i].t == p) return g_imgw[i].seq; return 0; }
 // NVN vertex streams 0–15 → Metal vertex buffer slots: 0–13 go to 16–29 (30 is the constant fallback buffer), 14 and 15 to 14 and 15. Metal has only the 31 slots 0–30; translated shaders use only buffer(0) (the argument buffer),
 // and the host's own vertex functions read no vertex buffers. 13 Sentinels uses stream 15, and the old 16 + stream went out of range (Metal assertion: buffer index (31) must be < 31)
 #define VB_SLOT(st) ((st) < 14 ? 16 + (st) : (st))
@@ -5404,6 +5414,27 @@ static void *tex_mtl_resolve(const tex_t *ct, int *in_storage, id<MTLTexture> __
             // above (a pool's finalize on the game's thread, an upgrade): then the view is of a texture that no longer shares the storage's bytes, so it is never published (own_view_put
             // checks that k still names b, and marks k looked up, in the same hold of g_smu as the entry), and the next format of the pair or a texture of the twin's own is tried
             if (!own_view_put(t->serial, &k, v)) { v = nil; continue; }
+        }
+        if (v) { if (!g_pool_walk) tu_stamp(v, 0); return tex_mtl_result(v, owned); }
+    }
+    {   // One that differs from a shared texture only by its target, among 2D array, cube and cube array (the same layers: depth counts them for all three), is a view of it
+        // with its own type. WRC Generations renders a light probe's cube (128x128, 6 levels) through a cube texture and writes its prefiltered levels 1-5 with a compute shader
+        // through a 2D array over the same storage; as two Metal textures, the cube it samples kept zeros in levels 1-5, its irradiance came out black and its cars lost their diffuse light
+        static const int lay[3] = {NVN_TEXTURE_TARGET_2D_ARRAY, NVN_TEXTURE_TARGET_CUBEMAP, NVN_TEXTURE_TARGET_CUBEMAP_ARRAY};
+        int mine = ak.d.target == lay[0] || ak.d.target == lay[1] || ak.d.target == lay[2];
+        id<MTLTexture> v = nil;
+        for (int j = 0; j < 3 && mine && !v; j++) {
+            if (lay[j] == ak.d.target) continue;
+            alias_key k; memcpy(&k, &ak, sizeof k); k.d.target = lay[j];
+            id<MTLTexture> b = own_alias_peek(&k);   // borrowed, as the sRGB partner's above
+            if (!b) continue;
+            MTLTextureDescriptor *d = tex_desc(t, 0);
+            if (!d || d.sampleCount > 1) break;
+            NSUInteger nsl = (b.textureType == MTLTextureTypeCube || b.textureType == MTLTextureTypeCubeArray ? 6 : 1) * b.arrayLength;
+            if (nsl != t->d.depth || (d.textureType == MTLTextureTypeCube && nsl != 6) || (d.textureType == MTLTextureTypeCubeArray && nsl % 6)) continue;
+            v = [b newTextureViewWithPixelFormat:b.pixelFormat textureType:d.textureType levels:NSMakeRange(0, b.mipmapLevelCount) slices:NSMakeRange(0, nsl)];
+            if (v && !own_view_put(t->serial, &k, v)) { v = nil; continue; }   // published as the sRGB partner's view is (b left the table meanwhile: not published)
+            if (v) { static int once; if (!once++) MLOG("texture over the storage of a shared texture with another target (NVN %d over %d): a Metal view of type %lu (first case ser=%llu)", ak.d.target, lay[j], (unsigned long)d.textureType, (unsigned long long)t->serial); }
         }
         if (v) { if (!g_pool_walk) tu_stamp(v, 0); return tex_mtl_result(v, owned); }
     }
@@ -13414,6 +13445,7 @@ static int encode_args_full(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stag
                                   (unsigned long)t.pixelFormat, (unsigned long)t.width, (unsigned long)t.height, (unsigned long)(t.parentTexture ? t.parentRelativeSlice : 0), (unsigned long)t.arrayLength, (unsigned long)t.textureType, (unsigned)b->dtt);
             slots[aid] = trid;
             USE(t, snap >= 0 ? MTLResourceUsageRead : MTLResourceUsageRead | MTLResourceUsageWrite);
+            if (real && snap < 0) imgw_note(t);
         } else if (b->kind == NVN_RB_TBUF || b->kind == NVN_RB_TBUFU) {   // Typed buffer: the buffer texture (target BUFFER) in texture slot r, or its handle in a uniform buffer (TBUFU)
             // A type-1 handle ORs two words, in either order, even for a samplerless fetch. Civilization VI's glyph vertices take the texture ID from the second word;
             // reading only the first (sampler) word bound the dummy buffer and collapsed the text. Use the same complete handle as ordinary bindless textures.
@@ -17089,10 +17121,57 @@ static int bc_alias_copy(const p_copy_t2t *c, id<MTLTexture> s, unsigned sl, uns
     PD("t compressed alias: dst=%llu → ser=%llu at blocks %d,%d size %dx%d", dt->serial, o.serial, c->dr.xoffset, c->dr.yoffset, c->sr.width, c->sr.height);
     return 1;
 }
+// A BC texture and an uncompressed texture over the same storage, one pixel per block (the same bytes per block, a grid of blocks x blocks, the same layers and levels), are
+// one set of bytes on NVN: a compute shader that compresses at run time writes the blocks through the uncompressed one and the game reads them through the BC one. Metal has no view
+// between a compressed and an uncompressed format, so they are two Metal textures, and the BC one never sees the blocks. Before a copy reads a BC texture, the blocks of that level are
+// copied into it from such a twin, through a buffer, as a draw into a BC texture does (bcrt_attach / bcrt_flush). WRC Generations encodes each light probe cube in BC6H through an
+// RGBA32_UI cube of 32x32 blocks (6 levels) and copies the BC6H cube's levels into its 64-cube probe array: with the copy reading the untouched BC6H texture, every probe stayed 0
+// and the deferred lighting drew the cars black. Open: a BC twin sampled directly (not copied) still reads its own Metal texture
+static int bc_twin_sync(const tex_t *t, id<MTLTexture> bc, NSUInteger level) {
+    if (!t || !t->pool || !nvn_fmt_bc((uint32_t)t->d.format) || !bc) return 0;
+    int bw = 0, bh = 0, bb = nvn_fmt_bpb(t->d.format, &bw, &bh); if (!bb || bw < 2) return 0;
+    // the twin may have another target with the same layers (WRC writes the blocks through a 2D array of 6 and copies from the cube): of several, the one a shader wrote last (imgw_note)
+    alias_key mine = tex_alias_key(t);
+    NSUInteger layers = bc.textureType == MTLTextureType3D ? 1 : (bc.textureType == MTLTextureTypeCube || bc.textureType == MTLTextureTypeCubeArray ? 6 : 1) * bc.arrayLength;
+    __block id<MTLTexture> tw_b = nil;
+    pthread_mutex_lock(&g_smu);
+    own_alias_at_locked((const void *)(uintptr_t)mine.pool, mine.off, ^(const alias_key *kp, id o) {
+        alias_key k = *kp; int kw = 0, kh = 0; id<MTLTexture> tw = tw_b;
+        if (k.d.format == mine.d.format || nvn_fmt_bc((uint32_t)k.d.format) || nvn_fmt_bpb(k.d.format, &kw, &kh) != bb || kw != 1 || kh != 1) return;
+        if (k.d.levels != mine.d.levels || k.d.samples != mine.d.samples || k.d.width != (mine.d.width + bw - 1) / bw || k.d.height != (mine.d.height + bh - 1) / bh) return;
+        id<MTLTexture> c = o;
+        NSUInteger cl = c.textureType == MTLTextureType3D ? 1 : (c.textureType == MTLTextureTypeCube || c.textureType == MTLTextureTypeCubeArray ? 6 : 1) * c.arrayLength;
+        if (cl != layers || (c.textureType == MTLTextureType3D) != (bc.textureType == MTLTextureType3D) || (c.textureType == MTLTextureType3D && c.depth != bc.depth)) return;
+        uint64_t cs = imgw_seq(c), ts = tw ? imgw_seq(tw) : 0;
+        if (!tw || cs > ts || (cs == ts && (c.usage & MTLTextureUsageShaderWrite) && !(tw.usage & MTLTextureUsageShaderWrite))) tw_b = c;
+    });
+    pthread_mutex_unlock(&g_smu);
+    id<MTLTexture> tw = tw_b;
+    if (!tw || tw == bc || level >= tw.mipmapLevelCount || level >= bc.mipmapLevelCount) return 0;
+    NSUInteger w = mip_extent(bc.width, level), h = mip_extent(bc.height, level), xw = mip_extent(tw.width, level), xh = mip_extent(tw.height, level);
+    NSUInteger zs = bc.textureType == MTLTextureType3D ? mip_extent(bc.depth, level) : 1, row = xw * (NSUInteger)bb, img = row * xh;
+    static id<MTLBuffer> buf;   // kept from copy to copy, replaced (deferred) by a larger one
+    if (!buf || buf.length < img * zs) {
+        if (buf) defer_obj_release(buf);
+        buf = [g_dev newBufferWithLength:img * zs options:MTLResourceStorageModePrivate];
+        if (!buf) { RED_ONCE(175, "BC twin: cannot create a %#lx-byte staging buffer", (unsigned long)(img * zs)); return 0; }
+        res_add(buf);
+    }
+    for (NSUInteger sl = 0; sl < layers; sl++) {
+        enc_b_copy_texture_buffer(blit(), tw, sl, level, MTLOriginMake(0, 0, 0), MTLSizeMake(xw, xh, zs), buf, 0, row, img);
+        enc_b_copy_buffer_texture(blit(), buf, 0, row, img, MTLSizeMake(w, h, zs), bc, sl, level, MTLOriginMake(0, 0, 0));
+    }
+    static uint64_t seen[16]; static int nseen;   // each BC texture once (the first 16)
+    int known = 0; for (int i = 0; i < nseen; i++) known |= seen[i] == t->serial;
+    if (!known && nseen < 16) { seen[nseen++] = t->serial; MLOG("BC twin: the blocks of a %lux%lu uncompressed texture over the same storage go into BC texture ser=%llu (%lux%lu, Metal format %lu) before it is copied from",
+                                                            (unsigned long)xw, (unsigned long)xh, (unsigned long long)t->serial, (unsigned long)w, (unsigned long)h, (unsigned long)bc.pixelFormat); }
+    return 1;
+}
 // GPU: texture -> texture (previously mislisted as a no-op, 3 times per frame on the character select page). Same size, not mirrored, same format -> blit layer by layer; the other semantics (scaling with filtering, mirroring, format change) cannot be expressed by blit: report a failure, to be implemented
 static id<MTLTexture> copy_t2t_enc(const p_copy_t2t *c) {
     rp_flush();   // Land the pending pure-clear render pass first; the blit() below would end the render pass anyway
     id<MTLTexture> s = tex_mtl_all(c->src);
+    if (s) bc_twin_sync(c->src, s, c->has_sv && c->sv.set_levels ? c->sv.base_level : 0);   // blocks a shader wrote through an uncompressed texture over a BC source's storage (bc_twin_sync)
     PD("T src=%llu dst=%llu %dx%dx%d→%dx%dx%d flags=%#x", c->src->serial, c->dst->serial, c->sr.width, c->sr.height, c->sr.depth, c->dr.width, c->dr.height, c->dr.depth, c->flags);
     if (!s || !c->dst) return nil;
     unsigned sl = c->has_sv && c->sv.set_levels ? c->sv.base_level : 0, dl = c->has_dv && c->dv.set_levels ? c->dv.base_level : 0;
@@ -17130,8 +17209,9 @@ static id<MTLTexture> copy_t2t_enc(const p_copy_t2t *c) {
         ser_gate(); enc_r_end(enc_r_begin(rp));
         return d;
     }
-    PD("t src=%llu lv%u sl%u xyz=%d,%d,%d dst=%llu lv%u sl%u xyz=%d,%d,%d size=%d,%d,%d", c->src->serial, sl, sz0, c->sr.xoffset, c->sr.yoffset, c->sr.zoffset,
-       c->dst->serial, dl, dz0, c->dr.xoffset, c->dr.yoffset, c->dr.zoffset, c->sr.width, c->sr.height, c->sr.depth);
+    PD("t src=%llu lv%u sl%u xyz=%d,%d,%d dst=%llu lv%u sl%u xyz=%d,%d,%d size=%d,%d,%d views: src layers %d target %d, dst layers %d target %d", c->src->serial, sl, sz0, c->sr.xoffset, c->sr.yoffset, c->sr.zoffset,
+       c->dst->serial, dl, dz0, c->dr.xoffset, c->dr.yoffset, c->dr.zoffset, c->sr.width, c->sr.height, c->sr.depth,
+       c->has_sv && c->sv.set_layers ? (int)c->sv.nlayers : -1, c->has_sv && c->sv.set_target ? (int)c->sv.target : -1, c->has_dv && c->dv.set_layers ? (int)c->dv.nlayers : -1, c->has_dv && c->dv.set_target ? (int)c->dv.target : -1);
     int s3 = c->src->d.target == 2, d3 = c->dst->d.target == 2, nz = c->sr.depth ? c->sr.depth : 1;
     // The draw path renders into the destination: one made without render-target use (packaged) gets it first, as a whole-level clear does (Paper Mario: The Thousand-Year Door copies a
     // 128x128 RGBA8 render target into an RG8 texture, mirrored in Y)
@@ -17163,17 +17243,19 @@ static id<MTLTexture> copy_t2t_enc(const p_copy_t2t *c) {
         return d;
     }
     if (c->sr.width != c->dr.width || c->sr.height != c->dr.height || (c->sr.depth ? c->sr.depth : 1) != (c->dr.depth ? c->dr.depth : 1) || (c->flags & ~NVN_COPY_FLAGS_ENGINE_2D_BIT & ~NVN_COPY_FLAGS_LINEAR_FILTER_BIT)
-        || s.pixelFormat != d.pixelFormat || s3 != d3) {
+        || s.pixelFormat != d.pixelFormat) {
         RED_ONCE(33, "texture→texture copy case not implemented: %dx%dx%d→%dx%dx%d flags %#x format %lu→%lu 3D %d→%d", c->sr.width, c->sr.height, c->sr.depth, c->dr.width, c->dr.height, c->dr.depth,
                  c->flags, (unsigned long)s.pixelFormat, (unsigned long)d.pixelFormat, s3, d3);
         return nil;
     }
     id<MTL4ComputeCommandEncoder> b = blit();
-    if (s3)
+    if (s3 && d3)
         enc_b_copy_texture(b, s, 0, sl, MTLOriginMake(c->sr.xoffset, c->sr.yoffset, c->sr.zoffset), MTLSizeMake(c->sr.width, c->sr.height, nz), d, 0, dl, MTLOriginMake(c->dr.xoffset, c->dr.yoffset, c->dr.zoffset));
-    else
+    else   // layer by layer; a 3D side takes its layer as the origin's z, a 2D / array side as the slice. 2D into 3D: WRC Generations builds its 32x32x32 RGBA16F colour grading
+           // table from 32x32 2D copies, one per depth slice (z offset); with the copy left out the table stayed 0 and the graded scene drew black under its HUD
         for (int z = 0; z < nz; z++)
-            enc_b_copy_texture(b, s, sz0 + c->sr.zoffset + z, sl, MTLOriginMake(c->sr.xoffset, c->sr.yoffset, 0), MTLSizeMake(c->sr.width, c->sr.height, 1), d, dz0 + c->dr.zoffset + z, dl, MTLOriginMake(c->dr.xoffset, c->dr.yoffset, 0));
+            enc_b_copy_texture(b, s, s3 ? 0 : sz0 + c->sr.zoffset + z, sl, MTLOriginMake(c->sr.xoffset, c->sr.yoffset, s3 ? c->sr.zoffset + z : 0), MTLSizeMake(c->sr.width, c->sr.height, 1),
+                               d, d3 ? 0 : dz0 + c->dr.zoffset + z, dl, MTLOriginMake(c->dr.xoffset, c->dr.yoffset, d3 ? c->dr.zoffset + z : 0));
     // Diagnostic DM_NVN_T2T_TRACE=WxH:file: after each copy into an RGBA16F texture of that size, copy the result once more into a trace buffer on the GPU timeline (frame numbers kept on the CPU side); after 240 copies write the file
     { static int on = -1; static uint32_t tw, th; static const char *tf; static id<MTLBuffer> tb; static int tn; static uint64_t tfr[240], from;
       if (on < 0) { const char *e = getenv("DM_NVN_T2T_TRACE"), *fe = getenv("DM_NVN_T2T_FROM"); on = e && sscanf(e, "%ux%u", &tw, &th) == 2 && (tf = strchr(e, ':')) && *++tf; from = fe ? strtoull(fe, NULL, 10) : 0; }
@@ -18094,20 +18176,23 @@ void td_note_layer(id<MTLTexture> t, uint64_t ser, NSUInteger lv, NSUInteger sl)
 // The next frame's targets, on request (the Mac's DM_CTL "texdump <path>", hle_hid.c): the path is kept (strdup), the frame number is the one after the current
 // The Mac's DM_CTL "texraw <serial> <path>" (hle_hid.c): level 0 of every slice (a cube's six faces) of the host texture behind a serial, raw, after the GPU finishes (header line: width height Metal format bytes per row, then the slice count when above one);
 // for a texture that is no render target (a default texture, a lookup table) whose content a shader depends on
-void dm_gfx_texraw(uint64_t serial, const char *path) {
+void dm_gfx_texraw_level(uint64_t serial, unsigned level, const char *path);
+void dm_gfx_texraw(uint64_t serial, const char *path) { dm_gfx_texraw_level(serial, 0, path); }
+void dm_gfx_texraw_level(uint64_t serial, unsigned level, const char *path) {   // "texraw <serial>:<level>": that mip level instead of level 0
     __unsafe_unretained id o = tex_get(serial);
     if ([o isKindOfClass:[NvPkg class]]) o = ((NvPkg *)o)->tex;   // a texture from the game's files
     if (!o || ![o conformsToProtocol:@protocol(MTLTexture)]) { MLOG("[texraw] ser=%llu: no host texture", (unsigned long long)serial); return; }
     id<MTLTexture> t = o; mtl_finish_gpu();
     if (t.storageMode == MTLStorageModeMemoryless || t.pixelFormat == MTLPixelFormatInvalid) return;
-    NSUInteger w = t.width, h = t.height, row = w * 16, sz = row * h;   // 16 bytes a texel: a multiple of every uncompressed texel size
+    if (level >= t.mipmapLevelCount) { MLOG("[texraw] ser=%llu: no level %u (%lu levels)", (unsigned long long)serial, level, (unsigned long)t.mipmapLevelCount); return; }
+    NSUInteger w = MAX(t.width >> level, 1u), h = MAX(t.height >> level, 1u), row = w * 16, sz = row * h;   // 16 bytes a texel: a multiple of every uncompressed texel size
     int d3 = t.textureType == MTLTextureType3D;   // a 3D texture: every depth slice, as slices
     NSUInteger ns = d3 ? MAX(t.depth, 1u) : (t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? 6 : 1) * MAX(t.arrayLength, 1u);   // every slice (a cube's six faces), one after another
     id<MTLBuffer> buf = [g_dev newBufferWithLength:sz * ns options:MTLResourceStorageModeShared];
     id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
     MTLBlitOption bo = t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone;
     for (NSUInteger s = 0; s < ns; s++)
-        [b copyFromTexture:t sourceSlice:d3 ? 0 : s sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, d3 ? s : 0) sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:sz * s destinationBytesPerRow:row destinationBytesPerImage:sz options:bo];
+        [b copyFromTexture:t sourceSlice:d3 ? 0 : s sourceLevel:level sourceOrigin:MTLOriginMake(0, 0, d3 ? s : 0) sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:sz * s destinationBytesPerRow:row destinationBytesPerImage:sz options:bo];
     [b endEncoding]; [cb commit]; [cb waitUntilCompleted];
     FILE *f = fopen(path, "wb"); if (f) { fprintf(f, "%lu %lu %lu %lu", (unsigned long)w, (unsigned long)h, (unsigned long)t.pixelFormat, (unsigned long)row); if (ns > 1) fprintf(f, " %lu", (unsigned long)ns); fputc('\n', f); fwrite(buf.contents, 1, sz * ns, f); fclose(f); }
     const uint8_t *p = buf.contents;
