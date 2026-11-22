@@ -5,6 +5,8 @@ import ast
 import os
 from pathlib import Path
 import re
+import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -50,6 +52,54 @@ class TessText(unittest.TestCase):
         k = host_kernel()
         for name in ('kernel void dm_tess_expand', 'dm_tcount', 'dm_tvert', 'dm_tcull'):
             self.assertIn(name, k)
+
+
+# A domain shader that reads no control point and no per-patch output (SPIRV-Cross writes no main0_patchIn and no stage_in): its position comes from
+# gl_TessCoord and its uniforms alone, as WRC Generations' 2841793b262e235a (a one-point patch)
+NO_INPUT_DOMAIN = '''#include <metal_stdlib>
+using namespace metal;
+
+struct u_t
+{
+    float4 m[2];
+};
+
+struct spvDescriptorSetBuffer0
+{
+    constant u_t* c [[id(0)]];
+};
+
+struct main0_out
+{
+    float4 gl_Position [[position, invariant]];
+};
+
+[[ patch(triangle, 0) ]] vertex main0_out main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]], float3 gl_TessCoord [[position_in_patch]])
+{
+    main0_out out = {};
+    out.gl_Position = float4(fma(gl_TessCoord.xy, (*spvDescriptorSet0.c).m[0].xy, (*spvDescriptorSet0.c).m[1].xy), 0.0, 1.0);
+    return out;
+}
+
+'''
+
+
+class TessDomainRewrite(unittest.TestCase):
+    def test_domain_without_inputs_gets_an_empty_patch_input(self):
+        with tempfile.TemporaryDirectory() as d:
+            spv = Path(d, 'k.spv')
+            spv.write_bytes(struct.pack('<5I', 0x07230203, 0x10000, 0, 1, 0))   # a header alone: no decorated inputs
+            src, facts = dmsh_tess.domain(NO_INPUT_DOMAIN, spv, {'mode': 'quads', 'spacing': 'equal', 'winding': 'ccw'})
+        self.assertEqual(facts['mode'], 'quads')
+        self.assertRegex(src, r'struct main0_patchIn\s*\{\s*\};')
+        self.assertNotIn('patchIn.gl_in', src)
+        self.assertIn('dm_tvert(', src)
+        self.assertNotIn('[[position_in_patch]]', src)
+        if shutil.which('xcrun'):
+            with tempfile.TemporaryDirectory() as d:
+                Path(d, 'ds.metal').write_text(src)
+                r = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-c', str(Path(d, 'ds.metal')), '-o', str(Path(d, 'ds.air'))], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
 
 
 @unittest.skipUnless(os.environ.get('DM_TEST_TESS'), 'set DM_TEST_TESS to the t_tess executable (make check_t_tess)')

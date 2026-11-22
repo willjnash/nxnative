@@ -356,9 +356,13 @@ def domain(src, spv, mode):
             cp_loads.append((mem, ty, slot))
             plain.append(f'    {ty}4 {mem};')
         src = src[:m.start()] + 'struct main0_in\n{\n' + '\n'.join(plain) + '\n};' + src[m.end():]
+    # A domain shader that reads neither a control point nor a per-patch output of its hull shader has no main0_patchIn (and no stage_in): its position comes
+    # from gl_TessCoord and its uniforms and textures alone (WRC Generations' 2841793b262e235a, a one-point patch). It gets an empty one, and no loads
     m, lines = _struct(src, 'main0_patchIn')
     if not m:
-        raise ValueError('tessellation: domain without main0_patchIn')
+        src = src[:entry.start()] + 'struct main0_patchIn\n{\n};\n\n' + src[entry.start():]
+        m, lines = _struct(src, 'main0_patchIn')
+    has_gl_in = any(ln.strip() == 'patch_control_point<main0_in> gl_in;' for ln in lines)
     patch_loads, plain = [], []
     for ln in lines:
         if ln.strip() == 'patch_control_point<main0_in> gl_in;':
@@ -396,12 +400,13 @@ def domain(src, spv, mode):
            f'    float3 gl_TessCoord = dm_tvert(dm_e & 4095u, dm_k, dm_lev, float(dm_tinfo[1].w), {md}u);',
            '    device const float4* dm_cp = dm_tbuf + ulong(gl_PrimitiveID) * dm_ncp * ' + str(CP_SLOTS) + 'u;',
            '    device const float4* dm_pp = dm_tbuf + dm_tinfo[0].z / 16u + ulong(gl_PrimitiveID) * ' + str(PATCH_SLOTS) + 'u;',
-           '    main0_patchIn patchIn;',
-           '    patchIn.gl_in.n = dm_ncp;',
-           '    for (uint dm_i = 0; dm_i < dm_ncp && dm_i < 32u; dm_i++)',
-           '    {']
-    pro += [f'        patchIn.gl_in.e[dm_i].{mem} = {ld(mem, ty, f"dm_cp[dm_i * {CP_SLOTS}u + {slot}u]")};' for mem, ty, slot in cp_loads]
-    pro += ['    }']
+           '    main0_patchIn patchIn;']
+    if has_gl_in:
+        pro += ['    patchIn.gl_in.n = dm_ncp;',
+                '    for (uint dm_i = 0; dm_i < dm_ncp && dm_i < 32u; dm_i++)',
+                '    {']
+        pro += [f'        patchIn.gl_in.e[dm_i].{mem} = {ld(mem, ty, f"dm_cp[dm_i * {CP_SLOTS}u + {slot}u]")};' for mem, ty, slot in cp_loads]
+        pro += ['    }']
     pro += [f'    patchIn.{mem} = {ld(mem, ty, f"dm_pp[{slot}u]")};' for mem, ty, slot in patch_loads]
     body_start = entry.end()
     end, depth = body_start, 1

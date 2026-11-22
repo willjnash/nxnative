@@ -28,7 +28,7 @@ int main(void) { @autoreleasepool {
         "fragment float4 f(bool front [[front_facing]]) { return front ? float4(0,1,0,1) : float4(1,0,0,1); }\n"
         options:nil error:&error];
     CHECK(library != nil,"test shaders compile"); if (!library) return 1;
-    static prog_t pg = {.serial=920001}; NvProg *program = [NvProg new];
+    static prog_t pg = {.serial=920001}; program = [NvProg new];
     NvShader *vs = [NvShader new]; vs->fn = [library newFunctionWithName:@"v"];
     vs->rf.nv = 1; vs->rf.v[0].ct = NVN_CT_FLOAT;
     memset(vs->rf.v[0].sh,0xff,sizeof vs->rf.v[0].sh);
@@ -79,7 +79,8 @@ int main(void) { @autoreleasepool {
     S.prog = bind_stages(&pg,1); S.prog = bind_stages(&pf,2);
     CHECK(S.prog && S.prog != &pg && prog_get(S.prog)->sh[0] == vs && prog_get(S.prog)->sh[1] == fs,"a vertex and a fragment program bound apart make a composite");
     P(nvnProgramFinalize)((NVNprogram *)&pf);
-    CHECK(!S.bst[1] && S.prog && prog_get(S.prog)->sh[0] == vs && !prog_get(S.prog)->sh[1],"finalizing a composite's fragment program drops its stage from the effective program");
+    composites[0] = S.prog ? prog_get(S.prog) : nil;
+    CHECK(!S.bst[1] && composites[0] && composites[0]->sh[0] == vs && !composites[0]->sh[1],"finalizing a composite's fragment program drops its stage from the effective program");
     memset(S.bst,0,sizeof S.bst); S.prog = NULL;
     // Native GPU state: matching queue/device origins keep NVN's NDC facing;
     // differing origins reverse it. CW and CCW expectations are explicit here.
@@ -171,6 +172,19 @@ int main(void) { @autoreleasepool {
         if (recorded >= 0) P(nvnCommandBufferFinalize)(&cb);
     }
     }
-    mtl_pool_del(vertices); free(vertices);
+    mtl_drain();
+    for (int queue=0;queue<2;queue++) P(nvnQueueFinalize)(&queues[queue]);
+    CHECK(!g_queue_states && !g_active_queue,"finalizing both queues releases their saved bindings");
+    P(nvnProgramFinalize)((NVNprogram *)&pg);
+    if (vertex_only) mtl_prog_release((prog_t *)vertex_only);
+    if (mixed) mtl_prog_release((prog_t *)mixed);
+    CHECK(!serial_get(pg.serial) && !serial_get(pf.serial)
+        && (!vertex_only || !serial_get(vertex_only->serial)) && (!mixed || !serial_get(mixed->serial)),"fixture programs and composites leave the serial registry");
+    mtl_tex_release(&target); mtl_pool_del(vertices);
+    // Retirement uses the next submission fence, even after the last draw.
+    mtl_sub_begin(); CHECK(mtl_wait(mtl_sub_commit(),5000000000ull),"fixture retirement submission completes");
+    mtl_drain(); defer_drain();
+    program = fprogram = composites[0] = composites[1] = nil;
+    P(nvnDeviceFinalize)(&device); free(vertices);
     printf("queue origin: %d checks, %d failed\n",checks,fails); return fails != 0;
 } }
