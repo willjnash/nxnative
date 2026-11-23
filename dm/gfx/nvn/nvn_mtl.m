@@ -42,8 +42,10 @@
 #include "nvn_present_history.h"
 #include "nvn_timestamp.h"
 #include "msl_image.h"
+#include "nvn_aspect.h"
 #include "dmsh_chain.h"   // DMSH_CHAIN: the translation chain version of the B shader library expected by this source tree, one for every game (beside this file, tools/dmsh_chain.py --header)
 #include "game_profile.h"   // game profile constants (profile id, the profile's switches)
+static const char g_aspect_ui_prefixes[][9] = DM_GAME_ASPECT_UI_PREFIXES;
 // Texture slot table per stage: 0-127 the combined handles (nvnCommandBufferBindTexture), 128-255 the separate texture binds (NVN_SEPTEX_SLOT0, nvn_obj.h)
 #define NTEX 256
 // The NVN driver's constant segments c0 and c2 (byte offsets, slot counts) and the binding kinds of the shader reflection have one definition, which the shader build reads too (dmsh_build.py through dmsh_abi.py)
@@ -3227,8 +3229,20 @@ static BOOL obj_is_tex(id object) {
     return is_texture;
 }
 
-static int g_red_once[178];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
+__attribute__((weak)) void dm_game_aspect_drawable(double width, double height) { (void)width; (void)height; }
+__attribute__((weak)) float dm_game_aspect(void) { return 0; }   // Graphics tests do not link the loader's supported-build / camera acknowledgement gate.
+static int g_red_once[179];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
 #define RED_ONCE(k, ...) do { _Static_assert((k) < sizeof g_red_once / sizeof *g_red_once, "a RED_ONCE key past g_red_once: raise its size"); if (!g_red_once[k]++) MLOG("[RED] " __VA_ARGS__); } while (0)
+// The Metal textures shaders last wrote as images (base textures, the last 64), with the order of the writes: bc_twin_sync takes the twin a shader wrote last, of the uncompressed
+// textures over a BC texture's storage (WRC Generations' encoder writes a cube's blocks through a 2D array; the cube made over the same bytes is never written). Encoding thread only
+static struct { const void *t; uint64_t seq; } g_imgw[64]; static uint64_t g_imgw_seq; static unsigned g_imgw_next;
+static const void *imgw_base(id<MTLTexture> t) { id<MTLTexture> b = t; while (b.parentTexture) b = b.parentTexture; return (__bridge const void *)b; }
+static void imgw_note(id<MTLTexture> t) {
+    if (!t) return; const void *p = imgw_base(t);
+    for (int i = 0; i < 64; i++) if (g_imgw[i].t == p) { g_imgw[i].seq = ++g_imgw_seq; return; }
+    g_imgw[g_imgw_next++ % 64] = (__typeof__(g_imgw[0])){p, ++g_imgw_seq};
+}
+static uint64_t imgw_seq(id<MTLTexture> t) { const void *p = imgw_base(t); for (int i = 0; i < 64; i++) if (g_imgw[i].t == p) return g_imgw[i].seq; return 0; }
 // NVN vertex streams 0–15 → Metal vertex buffer slots: 0–13 go to 16–29 (30 is the constant fallback buffer), 14 and 15 to 14 and 15. Metal has only the 31 slots 0–30; translated shaders use only buffer(0) (the argument buffer),
 // and the host's own vertex functions read no vertex buffers. 13 Sentinels uses stream 15, and the old 16 + stream went out of range (Metal assertion: buffer index (31) must be < 31)
 #define VB_SLOT(st) ((st) < 14 ? 16 + (st) : (st))
@@ -5852,6 +5866,27 @@ static void *tex_mtl_resolve(const tex_t *ct, int *in_storage, id<MTLTexture> __
         }
         if (v) { if (!g_pool_walk) tu_stamp(v, 0); return tex_mtl_result(v, owned); }
     }
+    {   // One that differs from a shared texture only by its target, among 2D array, cube and cube array (the same layers: depth counts them for all three), is a view of it
+        // with its own type. WRC Generations renders a light probe's cube (128x128, 6 levels) through a cube texture and writes its prefiltered levels 1-5 with a compute shader
+        // through a 2D array over the same storage; as two Metal textures, the cube it samples kept zeros in levels 1-5, its irradiance came out black and its cars lost their diffuse light
+        static const int lay[3] = {NVN_TEXTURE_TARGET_2D_ARRAY, NVN_TEXTURE_TARGET_CUBEMAP, NVN_TEXTURE_TARGET_CUBEMAP_ARRAY};
+        int mine = ak.d.target == lay[0] || ak.d.target == lay[1] || ak.d.target == lay[2];
+        id<MTLTexture> v = nil;
+        for (int j = 0; j < 3 && mine && !v; j++) {
+            if (lay[j] == ak.d.target) continue;
+            alias_key k; memcpy(&k, &ak, sizeof k); k.d.target = lay[j];
+            id<MTLTexture> b = own_alias_peek(&k);   // borrowed, as the sRGB partner's above
+            if (!b) continue;
+            MTLTextureDescriptor *d = tex_desc(t, 0);
+            if (!d || d.sampleCount > 1) break;
+            NSUInteger nsl = (b.textureType == MTLTextureTypeCube || b.textureType == MTLTextureTypeCubeArray ? 6 : 1) * b.arrayLength;
+            if (nsl != t->d.depth || (d.textureType == MTLTextureTypeCube && nsl != 6) || (d.textureType == MTLTextureTypeCubeArray && nsl % 6)) continue;
+            v = [b newTextureViewWithPixelFormat:b.pixelFormat textureType:d.textureType levels:NSMakeRange(0, b.mipmapLevelCount) slices:NSMakeRange(0, nsl)];
+            if (v && !own_view_put(t->serial, &k, v)) { v = nil; continue; }   // published as the sRGB partner's view is (b left the table meanwhile: not published)
+            if (v) { static int once; if (!once++) MLOG("texture over the storage of a shared texture with another target (NVN %d over %d): a Metal view of type %lu (first case ser=%llu)", ak.d.target, lay[j], (unsigned long)d.textureType, (unsigned long long)t->serial); }
+        }
+        if (v) { if (!g_pool_walk) tu_stamp(v, 0); return tex_mtl_result(v, owned); }
+    }
     // A texture no thread has resolved, read off the submit thread: its storage holds its content (the GPU has written none, or it would be resolved), as the console reads it.
     // Made here, its host texture would be filled from neither (tex_init_fill and tex_zero_fill are the submit thread's), and it would keep it: its first use on the submit thread,
     // which decides whether it is taken from its storage (tex_cpu_content), would never come
@@ -6323,6 +6358,39 @@ void mtl_ab_gpu(uint64_t f, double gpu_ms, double frame_ms) {
 }
 
 static uint64_t g_sd_dead_bytes, g_sd_n_dead, g_sd_n_all;
+// Final UI canvas (PR #817): the last depth-free 16:9 packed (BOTW) or float (TOTK) target before a draw to a texture the game presents. Adapted from
+// MacNativeGames (MIT; nvn_aspect.h). Remember confirmed geometry too: transient targets must be recognized before their UI, not at the later
+// swapchain pass. Only camera acknowledgement gates this shared mechanism. The presented textures are noted by present_enqueue (aspect_win_note)
+static uint64_t g_aspect_win[16]; static unsigned g_aspect_win_n;
+static void aspect_win_note(uint64_t ser) {
+    unsigned n = __atomic_load_n(&g_aspect_win_n, __ATOMIC_ACQUIRE);
+    for (unsigned i = 0; i < n && i < 16; i++) if (__atomic_load_n(&g_aspect_win[i], __ATOMIC_RELAXED) == ser) return;
+    if (n < 16) { __atomic_store_n(&g_aspect_win[n], ser, __ATOMIC_RELAXED); __atomic_store_n(&g_aspect_win_n, n + 1, __ATOMIC_RELEASE); }
+}
+static int aspect_win_is(uint64_t ser) {
+    unsigned n = __atomic_load_n(&g_aspect_win_n, __ATOMIC_ACQUIRE);
+    for (unsigned i = 0; i < n && i < 16; i++) if (__atomic_load_n(&g_aspect_win[i], __ATOMIC_RELAXED) == ser) return 1;
+    return 0;
+}
+static uint64_t g_aspect_canvas, g_aspect_last_canvas;
+static NSUInteger g_aspect_canvas_w, g_aspect_canvas_h, g_aspect_last_w, g_aspect_last_h;
+static int pf_is_float(MTLPixelFormat f);
+static void aspect_canvas_learn(MTL4RenderPassDescriptor *pd) {
+    if (!(dm_game_aspect() > 0) || R.rt.n < 1 || !R.rt.color[0]) return;
+    const tex_t *t = R.rt.color[0];
+    id<MTLTexture> c = pd.colorAttachments[0].texture;
+    if (aspect_win_is(t->serial)) {
+        if (g_aspect_last_canvas) {
+            g_aspect_canvas = g_aspect_last_canvas;
+            g_aspect_canvas_w = g_aspect_last_w; g_aspect_canvas_h = g_aspect_last_h;
+        }
+    } else if (c && nvn_aspect_canvas_candidate(c.width, c.height, pd.colorAttachments[0].level,
+               pd.depthAttachment.texture != nil, c.pixelFormat == MTLPixelFormatRGB10A2Unorm || pf_is_float(c.pixelFormat))) {
+        g_aspect_last_canvas = t->serial; g_aspect_last_w = c.width; g_aspect_last_h = c.height;
+        if (c.width == g_aspect_canvas_w && c.height == g_aspect_canvas_h)
+            g_aspect_canvas = t->serial;
+    }
+}
 static void sd_finish(void);
 static int pf_is_float(MTLPixelFormat f) {   // Float color formats that can store NaN (sentinel choice for the load-elision probe; RGB9E5 cannot store NaN and does not count)
     switch (f) { case MTLPixelFormatR16Float: case MTLPixelFormatRG16Float: case MTLPixelFormatRGBA16Float: case MTLPixelFormatR32Float:
@@ -6826,6 +6894,7 @@ static void *rp_begin_ex_(int clear_only) {
         NSUInteger tw = 0, th = 0; if (!cl) rt_dims(&tw, &th);
         if (tw * th >= (1u << 24)) { NSUInteger w = MIN(tw, (NSUInteger)MAX((long)R.sc.x + R.sc.w, 1)), h = MIN(th, (NSUInteger)MAX((long)R.sc.y + R.sc.h, 1));
             if (w * h * 2 <= tw * th) { pd.renderTargetWidth = w; pd.renderTargetHeight = h; g_rp_aw = w; g_rp_ah = h; } } }
+    aspect_canvas_learn(pd);
     // A pass covers only the smallest of its attachments, and so does a clear folded into its load action, while NVN clears the whole target. Bayonetta 2 (SDK 3.6) starts every frame with a
     // 32x32 or 256x256 colour target beside its 1280x720 depth buffer and clears the depth there: only that corner was cleared, the scene behind failed the depth test against the
     // previous frames' depth everywhere else, and its story narration showed in the top-left corner of a black screen. A cleared attachment larger than the pass is cleared in a pass of its own first.
@@ -7105,6 +7174,7 @@ static void shmap_read(void) {
     id<MTLLibrary> xlib; int xlib_state;   // the side library <key>_bx, loaded once on first need (bx_lib) for at_fn, lo_fn and typed_fn
     uint16_t tf_stride[4]; uint32_t cb_ext[16], sb_ro; nvn_refl rf; id<MTLArgumentEncoder> ae; NSUInteger arg_len; int stage, layer_out, viewport_mask; const char *builtin; uint64_t logged; char key[24]; id<MTLBuffer> c1buf; uint64_t c1_gpu; size_t c1off;
     NSDictionary *rtMetadata;   // immutable RT runtime/catalog JSON, present only for the universal RT library
+    int aspect_ui_layout;   // immutable profile classification, set once with key in shader_load (PR #817)
     uint32_t geo_vertices, geo_invocations, geo_output, geo_stride, geo_index_stride;
     uint8_t mesh_kind, mesh_notask; uint16_t mesh_threads, mesh_payload;   // an NVN2 task (1) or mesh (2) shader, a mesh shader with no task, its workgroup's threads, its payload's bytes (dmsh_meshstage.py)
     id<MTLFunction> mesh_obj;   // a mesh shader with no task: the object function that launches its workgroups in blocks of DMSH_MESH_GRID (dmsh_meshstage.py main0_o)
@@ -7495,6 +7565,7 @@ static NvShader *shader_load(NSString *pc, int stage, int layer) {
             o->geo_words = (uint32_t)reads.count;
         } }
     o->fn = fn4_note([lib newFunctionWithName:entry], lib, entry, nil); o->stage = stage; strlcpy(o->key, pc.UTF8String, sizeof o->key); o->ventry = entry;
+    if (stage == 0) o->aspect_ui_layout = nvn_aspect_ui_prefix(o->key, g_aspect_ui_prefixes, DM_GAME_ASPECT_UI_PREFIX_COUNT);
     if (stage == 0 && !layer) {   // the same entry point in the side libraries <key>_bp and <key>_bv (pull_load, vin_fn), by the names the reflection gives them
         o->pentry = side_entry(j[@"pull"], ez ? @"entry_z" : @"entry", entry);
         o->wlentry = side_entry(j[@"pull"], ez ? @"entry_z_wl" : @"entry_wl", [entry stringByAppendingString:@"_wl"]);
@@ -14644,6 +14715,7 @@ static int encode_args_full(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stag
                                   (unsigned long)t.pixelFormat, (unsigned long)t.width, (unsigned long)t.height, (unsigned long)(t.parentTexture ? t.parentRelativeSlice : 0), (unsigned long)t.arrayLength, (unsigned long)t.textureType, (unsigned)b->dtt);
             slots[aid] = trid;
             USE(t, snap >= 0 ? MTLResourceUsageRead : MTLResourceUsageRead | MTLResourceUsageWrite);
+            if (real && snap < 0) imgw_note(t);
         } else if (b->kind == NVN_RB_TBUF || b->kind == NVN_RB_TBUFU) {   // Typed buffer: the buffer texture (target BUFFER) in texture slot r, or its handle in a uniform buffer (TBUFU)
             // A type-1 handle ORs two words, in either order, even for a samplerless fetch. Civilization VI's glyph vertices take the texture ID from the second word;
             // reading only the first (sampler) word bound the dummy buffer and collapsed the text. Use the same complete handle as ordinary bindless textures.
@@ -17176,7 +17248,10 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
     if (g_enc && g_vis_counting && g_vis_need && g_vis_n >= VIS_SLOTS) rp_end();   // this draw's query needs a slot and the buffer is bound for the whole pass: the next pass begins with a new one (rp_begin_ex)
     if (g_enc && g_rp_aw && (!R.has_sc || (long)R.sc.x + R.sc.w > (long)g_rp_aw || (long)R.sc.y + R.sc.h > (long)g_rp_ah)) rp_end();   // leaves the pass's render area
     fb_prepare(pr);   // same-pass feedback sampling: copy the snapshot first (see fb_prepare)
-    if (R.has_sc && !g_enc && !S.rast_discard) {
+    // Canvas UI scissors are transformed below; an originally off-canvas
+    // rectangle can become visible after squeezing and cannot be rejected here.
+    if (R.has_sc && !g_enc && !S.rast_discard &&
+        !(dm_game_aspect() > 0 && R.rt.n > 0 && R.rt.color[0] && R.rt.color[0]->serial == g_aspect_canvas)) {
         NSUInteger tw0 = 0, th0 = 0; rt_dims(&tw0, &th0);
         long x0 = R.sc.x < 0 ? 0 : R.sc.x, y0 = R.sc.y < 0 ? 0 : R.sc.y, x1 = (long)R.sc.x + R.sc.w, y1 = (long)R.sc.y + R.sc.h;
         if (x1 > (long)tw0) x1 = tw0; if (y1 > (long)th0) y1 = th0;
@@ -17239,7 +17314,28 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
       if (!(g_ed.ok & ED_SREF) || g_ed.sref != sr || g_ed.sref_b != sb) { enc_r_stencil_ref(en, sr, sb); g_ed.sref = sr; g_ed.sref_b = sb; g_ed.ok |= ED_SREF; } }
     // Viewport / scissor (clamped within the target size)
     NSUInteger tw = g_pass.tw, th = g_pass.th;
+    double aspect_x = 1, aspect_y = 1;
+    double effective_aspect = dm_game_aspect();
+    if (effective_aspect > 0 && R.rt.n > 0 && R.rt.color[0] && R.rt.color[0]->serial == g_aspect_canvas) {
+        // The menus' blurred scene is a quad too: its first fragment texture
+        // is a GPU-rendered 16:9 picture, not a layout image. Keep it full width.
+        int scene_picture = 0, tid = (int)(S.tex[1][0] & 0xfffff);
+        os_unfair_lock_lock(&g_rmu);
+        if (tid > 0 && tid < g_ntreg && g_treg[tid].ok) {
+            const tex_t *t = &g_treg[tid].t;
+            scene_picture = t->d.width >= 320 && t->d.height &&
+                fabs((double)t->d.width / t->d.height * 9 / 16 - 1) < 0.02 && mtl_tex_gpu_owned(t->serial);
+        }
+        os_unfair_lock_unlock(&g_rmu);
+        if (nvn_aspect_ui_draw(1, dw ? dw->count : di ? di->count : 0, scene_picture) &&
+            nvn_aspect_ui_shader(pf_is_float(g_pass.cfmt[0]), pr->sh[0] && pr->sh[0]->aspect_ui_layout))
+            nvn_aspect_ui_scale(effective_aspect, &aspect_x, &aspect_y);
+    }
     { MTLViewport v = S.has_vp ? (MTLViewport){S.vp[0][0], S.vp[0][1], S.vp[0][2], S.vp[0][3], S.dr[0], S.dr[1]} : (MTLViewport){0, 0, tw, th, 0, 1};
+      if (aspect_x != 1 || aspect_y != 1) {
+          nvn_aspect_rect a = nvn_aspect_ui_rect((nvn_aspect_rect){v.originX, v.originY, v.width, v.height}, tw, th, aspect_x, aspect_y);
+          v.originX = a.x; v.originY = a.y; v.width = a.w; v.height = a.h;
+      }
       if (vp_origin_ll()) { v.originY += v.height; v.height = -v.height; }   // the viewport command's recording device origin
       // Viewport swizzle: NEGATIVE_Y negates clip y, the same as the viewport flipped about its centre; facing is decided after it on the GPU as in Metal, so the winding stays.
       // Other swizzles (axis exchanges, negated x / z / w) are no viewport change and are drawn unswizzled
@@ -17249,7 +17345,10 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
       if (!(g_ed.ok & ED_VP) || memcmp(&g_ed.vp, &v, sizeof v)) { enc_r_viewport(en, v); g_ed.vp = v; g_ed.ok |= ED_VP; } }
     MTLScissorRect sc = {0, 0, tw, th};
     if (R.has_sc && !S.rast_discard) {   // raster state cannot suppress vertex storage writes
-        long x0 = R.sc.x < 0 ? 0 : R.sc.x, y0 = R.sc.y <= 0 ? 0 : R.sc.y, x1 = (long)R.sc.x + R.sc.w, y1 = (long)R.sc.y + R.sc.h;
+        long sx0 = R.sc.x, sy0 = R.sc.y, sx1 = (long)R.sc.x + R.sc.w, sy1 = (long)R.sc.y + R.sc.h;
+        if (aspect_x != 1) { sx0 = lround(tw / 2.0 + (sx0 - tw / 2.0) * aspect_x); sx1 = lround(tw / 2.0 + (sx1 - tw / 2.0) * aspect_x); }
+        if (aspect_y != 1) { sy0 = lround(th / 2.0 + (sy0 - th / 2.0) * aspect_y); sy1 = lround(th / 2.0 + (sy1 - th / 2.0) * aspect_y); }
+        long x0 = MAX(sx0, 0), y0 = MAX(sy0, 0), x1 = sx1, y1 = sy1;
         if (x1 > (long)tw) x1 = tw; if (y1 > (long)th) y1 = th;
         if (x1 <= x0 || y1 <= y0) { PD("Z %llu draw skipped: empty scissor (%d,%d %dx%d, target %lux%lu)", g_stat_pass, R.sc.x, R.sc.y, R.sc.w, R.sc.h, (unsigned long)tw, (unsigned long)th); return; }
         sc = (MTLScissorRect){(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)};
@@ -18417,10 +18516,57 @@ static int bc_alias_copy(const p_copy_t2t *c, id<MTLTexture> s, unsigned sl, uns
     PD("t compressed alias: dst=%llu → ser=%llu at blocks %d,%d size %dx%d", dt->serial, o.serial, c->dr.xoffset, c->dr.yoffset, c->sr.width, c->sr.height);
     return 1;
 }
+// A BC texture and an uncompressed texture over the same storage, one pixel per block (the same bytes per block, a grid of blocks x blocks, the same layers and levels), are
+// one set of bytes on NVN: a compute shader that compresses at run time writes the blocks through the uncompressed one and the game reads them through the BC one. Metal has no view
+// between a compressed and an uncompressed format, so they are two Metal textures, and the BC one never sees the blocks. Before a copy reads a BC texture, the blocks of that level are
+// copied into it from such a twin, through a buffer, as a draw into a BC texture does (bcrt_attach / bcrt_flush). WRC Generations encodes each light probe cube in BC6H through an
+// RGBA32_UI cube of 32x32 blocks (6 levels) and copies the BC6H cube's levels into its 64-cube probe array: with the copy reading the untouched BC6H texture, every probe stayed 0
+// and the deferred lighting drew the cars black. Open: a BC twin sampled directly (not copied) still reads its own Metal texture
+static int bc_twin_sync(const tex_t *t, id<MTLTexture> bc, NSUInteger level) {
+    if (!t || !t->pool || !nvn_fmt_bc((uint32_t)t->d.format) || !bc) return 0;
+    int bw = 0, bh = 0, bb = nvn_fmt_bpb(t->d.format, &bw, &bh); if (!bb || bw < 2) return 0;
+    // the twin may have another target with the same layers (WRC writes the blocks through a 2D array of 6 and copies from the cube): of several, the one a shader wrote last (imgw_note)
+    alias_key mine = tex_alias_key(t);
+    NSUInteger layers = bc.textureType == MTLTextureType3D ? 1 : (bc.textureType == MTLTextureTypeCube || bc.textureType == MTLTextureTypeCubeArray ? 6 : 1) * bc.arrayLength;
+    __block id<MTLTexture> tw_b = nil;
+    pthread_mutex_lock(&g_smu);
+    own_alias_at_locked((const void *)(uintptr_t)mine.pool, mine.off, ^(const alias_key *kp, id o) {
+        alias_key k = *kp; int kw = 0, kh = 0; id<MTLTexture> tw = tw_b;
+        if (k.d.format == mine.d.format || nvn_fmt_bc((uint32_t)k.d.format) || nvn_fmt_bpb(k.d.format, &kw, &kh) != bb || kw != 1 || kh != 1) return;
+        if (k.d.levels != mine.d.levels || k.d.samples != mine.d.samples || k.d.width != (mine.d.width + bw - 1) / bw || k.d.height != (mine.d.height + bh - 1) / bh) return;
+        id<MTLTexture> c = o;
+        NSUInteger cl = c.textureType == MTLTextureType3D ? 1 : (c.textureType == MTLTextureTypeCube || c.textureType == MTLTextureTypeCubeArray ? 6 : 1) * c.arrayLength;
+        if (cl != layers || (c.textureType == MTLTextureType3D) != (bc.textureType == MTLTextureType3D) || (c.textureType == MTLTextureType3D && c.depth != bc.depth)) return;
+        uint64_t cs = imgw_seq(c), ts = tw ? imgw_seq(tw) : 0;
+        if (!tw || cs > ts || (cs == ts && (c.usage & MTLTextureUsageShaderWrite) && !(tw.usage & MTLTextureUsageShaderWrite))) tw_b = c;
+    });
+    pthread_mutex_unlock(&g_smu);
+    id<MTLTexture> tw = tw_b;
+    if (!tw || tw == bc || level >= tw.mipmapLevelCount || level >= bc.mipmapLevelCount) return 0;
+    NSUInteger w = mip_extent(bc.width, level), h = mip_extent(bc.height, level), xw = mip_extent(tw.width, level), xh = mip_extent(tw.height, level);
+    NSUInteger zs = bc.textureType == MTLTextureType3D ? mip_extent(bc.depth, level) : 1, row = xw * (NSUInteger)bb, img = row * xh;
+    static id<MTLBuffer> buf;   // kept from copy to copy, replaced (deferred) by a larger one
+    if (!buf || buf.length < img * zs) {
+        if (buf) defer_obj_release(buf);
+        buf = [g_dev newBufferWithLength:img * zs options:MTLResourceStorageModePrivate];
+        if (!buf) { RED_ONCE(178, "BC twin: cannot create a %#lx-byte staging buffer", (unsigned long)(img * zs)); return 0; }
+        res_add(buf);
+    }
+    for (NSUInteger sl = 0; sl < layers; sl++) {
+        enc_b_copy_texture_buffer(blit(), tw, sl, level, MTLOriginMake(0, 0, 0), MTLSizeMake(xw, xh, zs), buf, 0, row, img);
+        enc_b_copy_buffer_texture(blit(), buf, 0, row, img, MTLSizeMake(w, h, zs), bc, sl, level, MTLOriginMake(0, 0, 0));
+    }
+    static uint64_t seen[16]; static int nseen;   // each BC texture once (the first 16)
+    int known = 0; for (int i = 0; i < nseen; i++) known |= seen[i] == t->serial;
+    if (!known && nseen < 16) { seen[nseen++] = t->serial; MLOG("BC twin: the blocks of a %lux%lu uncompressed texture over the same storage go into BC texture ser=%llu (%lux%lu, Metal format %lu) before it is copied from",
+                                                            (unsigned long)xw, (unsigned long)xh, (unsigned long long)t->serial, (unsigned long)w, (unsigned long)h, (unsigned long)bc.pixelFormat); }
+    return 1;
+}
 // GPU: texture -> texture (previously mislisted as a no-op, 3 times per frame on the character select page). Same size, not mirrored, same format -> blit layer by layer; the other semantics (scaling with filtering, mirroring, format change) cannot be expressed by blit: report a failure, to be implemented
 static id<MTLTexture> copy_t2t_enc(const p_copy_t2t *c) {
     rp_flush();   // Land the pending pure-clear render pass first; the blit() below would end the render pass anyway
     id<MTLTexture> s = tex_mtl_all(c->src);
+    if (s) bc_twin_sync(c->src, s, c->has_sv && c->sv.set_levels ? c->sv.base_level : 0);   // blocks a shader wrote through an uncompressed texture over a BC source's storage (bc_twin_sync)
     PD("T src=%llu dst=%llu %dx%dx%d→%dx%dx%d flags=%#x", c->src->serial, c->dst->serial, c->sr.width, c->sr.height, c->sr.depth, c->dr.width, c->dr.height, c->dr.depth, c->flags);
     if (!s || !c->dst) return nil;
     unsigned sl = c->has_sv && c->sv.set_levels ? c->sv.base_level : 0, dl = c->has_dv && c->dv.set_levels ? c->dv.base_level : 0;
@@ -18485,8 +18631,9 @@ static id<MTLTexture> copy_t2t_enc(const p_copy_t2t *c) {
         }
         return d;
     }
-    PD("t src=%llu lv%u sl%u xyz=%d,%d,%d dst=%llu lv%u sl%u xyz=%d,%d,%d size=%d,%d,%d", c->src->serial, sl, sz0, c->sr.xoffset, c->sr.yoffset, c->sr.zoffset,
-       c->dst->serial, dl, dz0, c->dr.xoffset, c->dr.yoffset, c->dr.zoffset, c->sr.width, c->sr.height, c->sr.depth);
+    PD("t src=%llu lv%u sl%u xyz=%d,%d,%d dst=%llu lv%u sl%u xyz=%d,%d,%d size=%d,%d,%d views: src layers %d target %d, dst layers %d target %d", c->src->serial, sl, sz0, c->sr.xoffset, c->sr.yoffset, c->sr.zoffset,
+       c->dst->serial, dl, dz0, c->dr.xoffset, c->dr.yoffset, c->dr.zoffset, c->sr.width, c->sr.height, c->sr.depth,
+       c->has_sv && c->sv.set_layers ? (int)c->sv.nlayers : -1, c->has_sv && c->sv.set_target ? (int)c->sv.target : -1, c->has_dv && c->dv.set_layers ? (int)c->dv.nlayers : -1, c->has_dv && c->dv.set_target ? (int)c->dv.target : -1);
     int s3 = c->src->d.target == 2, d3 = c->dst->d.target == 2, nz = c->sr.depth ? c->sr.depth : 1;
     // The draw path renders into the destination: one made without render-target use (packaged) gets it first, as a whole-level clear does (Paper Mario: The Thousand-Year Door copies a
     // 128x128 RGBA8 render target into an RG8 texture, mirrored in Y)
@@ -18518,17 +18665,19 @@ static id<MTLTexture> copy_t2t_enc(const p_copy_t2t *c) {
         return d;
     }
     if (c->sr.width != c->dr.width || c->sr.height != c->dr.height || (c->sr.depth ? c->sr.depth : 1) != (c->dr.depth ? c->dr.depth : 1) || (c->flags & ~NVN_COPY_FLAGS_ENGINE_2D_BIT & ~NVN_COPY_FLAGS_LINEAR_FILTER_BIT)
-        || s.pixelFormat != d.pixelFormat || s3 != d3) {
+        || s.pixelFormat != d.pixelFormat) {
         RED_ONCE(33, "texture→texture copy case not implemented: %dx%dx%d→%dx%dx%d flags %#x format %lu→%lu 3D %d→%d", c->sr.width, c->sr.height, c->sr.depth, c->dr.width, c->dr.height, c->dr.depth,
                  c->flags, (unsigned long)s.pixelFormat, (unsigned long)d.pixelFormat, s3, d3);
         return nil;
     }
     id<MTL4ComputeCommandEncoder> b = blit();
-    if (s3)
+    if (s3 && d3)
         enc_b_copy_texture(b, s, 0, sl, MTLOriginMake(c->sr.xoffset, c->sr.yoffset, c->sr.zoffset), MTLSizeMake(c->sr.width, c->sr.height, nz), d, 0, dl, MTLOriginMake(c->dr.xoffset, c->dr.yoffset, c->dr.zoffset));
-    else
+    else   // layer by layer; a 3D side takes its layer as the origin's z, a 2D / array side as the slice. 2D into 3D: WRC Generations builds its 32x32x32 RGBA16F colour grading
+           // table from 32x32 2D copies, one per depth slice (z offset); with the copy left out the table stayed 0 and the graded scene drew black under its HUD
         for (int z = 0; z < nz; z++)
-            enc_b_copy_texture(b, s, sz0 + c->sr.zoffset + z, sl, MTLOriginMake(c->sr.xoffset, c->sr.yoffset, 0), MTLSizeMake(c->sr.width, c->sr.height, 1), d, dz0 + c->dr.zoffset + z, dl, MTLOriginMake(c->dr.xoffset, c->dr.yoffset, 0));
+            enc_b_copy_texture(b, s, s3 ? 0 : sz0 + c->sr.zoffset + z, sl, MTLOriginMake(c->sr.xoffset, c->sr.yoffset, s3 ? c->sr.zoffset + z : 0), MTLSizeMake(c->sr.width, c->sr.height, 1),
+                               d, d3 ? 0 : dz0 + c->dr.zoffset + z, dl, MTLOriginMake(c->dr.xoffset, c->dr.yoffset, d3 ? c->dr.zoffset + z : 0));
     // Diagnostic DM_NVN_T2T_TRACE=WxH:file: after each copy into an RGBA16F texture of that size, copy the result once more into a trace buffer on the GPU timeline (frame numbers kept on the CPU side); after 240 copies write the file
     { static int on = -1; static uint32_t tw, th; static const char *tf; static id<MTLBuffer> tb; static int tn; static uint64_t tfr[240], from;
       if (on < 0) { const char *e = getenv("DM_NVN_T2T_TRACE"), *fe = getenv("DM_NVN_T2T_FROM"); on = e && sscanf(e, "%ux%u", &tw, &th) == 2 && (tf = strchr(e, ':')) && *++tf; from = fe ? strtoull(fe, NULL, 10) : 0; }
@@ -19469,20 +19618,23 @@ void td_note_layer(id<MTLTexture> t, uint64_t ser, NSUInteger lv, NSUInteger sl)
 // The next frame's targets, on request (the Mac's DM_CTL "texdump <path>", hle_hid.c): the path is kept (strdup), the frame number is the one after the current
 // The Mac's DM_CTL "texraw <serial> <path>" (hle_hid.c): level 0 of every slice (a cube's six faces) of the host texture behind a serial, raw, after the GPU finishes (header line: width height Metal format bytes per row, then the slice count when above one);
 // for a texture that is no render target (a default texture, a lookup table) whose content a shader depends on
-void dm_gfx_texraw(uint64_t serial, const char *path) {
+void dm_gfx_texraw_level(uint64_t serial, unsigned level, const char *path);
+void dm_gfx_texraw(uint64_t serial, const char *path) { dm_gfx_texraw_level(serial, 0, path); }
+void dm_gfx_texraw_level(uint64_t serial, unsigned level, const char *path) {   // "texraw <serial>:<level>": that mip level instead of level 0
     __unsafe_unretained id o = tex_get(serial);
     if ([o isKindOfClass:[NvPkg class]]) o = ((NvPkg *)o)->tex;   // a texture from the game's files
     if (!o || ![o conformsToProtocol:@protocol(MTLTexture)]) { MLOG("[texraw] ser=%llu: no host texture", (unsigned long long)serial); return; }
     id<MTLTexture> t = o; mtl_finish_gpu();
     if (t.storageMode == MTLStorageModeMemoryless || t.pixelFormat == MTLPixelFormatInvalid) return;
-    NSUInteger w = t.width, h = t.height, row = w * 16, sz = row * h;   // 16 bytes a texel: a multiple of every uncompressed texel size
+    if (level >= t.mipmapLevelCount) { MLOG("[texraw] ser=%llu: no level %u (%lu levels)", (unsigned long long)serial, level, (unsigned long)t.mipmapLevelCount); return; }
+    NSUInteger w = MAX(t.width >> level, 1u), h = MAX(t.height >> level, 1u), row = w * 16, sz = row * h;   // 16 bytes a texel: a multiple of every uncompressed texel size
     int d3 = t.textureType == MTLTextureType3D;   // a 3D texture: every depth slice, as slices
     NSUInteger ns = d3 ? MAX(t.depth, 1u) : (t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? 6 : 1) * MAX(t.arrayLength, 1u);   // every slice (a cube's six faces), one after another
     id<MTLBuffer> buf = [g_dev newBufferWithLength:sz * ns options:MTLResourceStorageModeShared];
     id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
     MTLBlitOption bo = t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone;
     for (NSUInteger s = 0; s < ns; s++)
-        [b copyFromTexture:t sourceSlice:d3 ? 0 : s sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, d3 ? s : 0) sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:sz * s destinationBytesPerRow:row destinationBytesPerImage:sz options:bo];
+        [b copyFromTexture:t sourceSlice:d3 ? 0 : s sourceLevel:level sourceOrigin:MTLOriginMake(0, 0, d3 ? s : 0) sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:sz * s destinationBytesPerRow:row destinationBytesPerImage:sz options:bo];
     [b endEncoding]; [cb commit]; [cb waitUntilCompleted];
     FILE *f = fopen(path, "wb"); if (f) { fprintf(f, "%lu %lu %lu %lu", (unsigned long)w, (unsigned long)h, (unsigned long)t.pixelFormat, (unsigned long)row); if (ns > 1) fprintf(f, " %lu", (unsigned long)ns); fputc('\n', f); fwrite(buf.contents, 1, sz * ns, f); fclose(f); }
     const uint8_t *p = buf.contents;
@@ -19717,14 +19869,12 @@ static id<MTLTexture> present_raw_src(id<MTLTexture> src) {
     if (!v) { RED_ONCE(69, "present: cannot create a non-sRGB view of the sRGB swapchain texture (format %lu); presenting the decoded values", (unsigned long)src.pixelFormat); return src; }
     return v;
 }
-// The rectangle of the canvas (dw x dh) the picture (pw x ph) is drawn into: the picture's aspect ratio kept and centred, black bars in the rest (no stretching when the screen's ratio
-// differs from the game's, e.g. iPhone about 19.5:9 against the game's 16:9); when the ratios differ by under 1 % (the remainder from a game width that is a multiple of 8 in the
-// full-screen setup, e.g. 1952x900 against 2868x1320 differs by 0.17 %) the whole canvas, leaving no border of a few pixels
-static MTLViewport present_viewport(double pw, double ph, double dw, double dh) {
-    double s = fmin(dw / pw, dh / ph);
-    MTLViewport vp = {floor((dw - pw * s) / 2), floor((dh - ph * s) / 2), round(pw * s), round(ph * s), 0, 1};
-    if (fabs((dw / dh) / (pw / ph) - 1) < 0.01) vp = (MTLViewport){0, 0, dw, dh, 0, 1};
-    return vp;
+// Both present encoders (including MetalFX and offscreen captures) use this
+// geometry. The acknowledged camera aspect describes the anamorphic source;
+// unsupported games retain aspect-fit using the valid crop, exactly as before.
+static MTLViewport present_viewport(double cw, double ch, double dw, double dh) {
+    nvn_aspect_rect r = nvn_aspect_present(cw, ch, dw, dh, dm_game_aspect());
+    return (MTLViewport){r.x, r.y, r.w, r.h, 0, 1};
 }
 // The shape the picture is shown in, whatever part of the texture it comes from. The Switch's compositor stretches a buffer's crop to the layer, so a crop only picks texels: Super
 // Mario Galaxy 2 draws its storybook cutscenes anamorphically into 1200x960 of a 1920x1080 swapchain (800x640 handheld). The layer fills the display, 16:9, unless the game sized it
@@ -20187,8 +20337,8 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
     if (!src) { RED_ONCE(8, "present texture could not get an MTLTexture"); return 0; }
     // The picture's shape for the front end's layout (front.h front_picture_shape): reported when its width / height changes by more than 0.1 %, not on a size change of the same
     // shape (1280x720 handheld, 1920x1080 docked)
-    { static double last; double w, h; present_shape(src, crop, &w, &h); double a = w / h;
-      if (fabs(a - last) > last * 0.001) { last = a; MLOG("present: picture shape %.0fx%.0f (%.3f:1) for the front end's layout", w, h, a); front_picture_shape((int)w, (int)h); } }
+    { static double last; static float last_effective; double w, h; present_shape(src, crop, &w, &h); double a = w / h; float effective = dm_game_aspect();   // a camera acknowledgement change re-lays out too (PR #817)
+      if (fabs(a - last) > last * 0.001 || effective != last_effective) { last = a; last_effective = effective; MLOG("present: picture shape %.0fx%.0f (%.3f:1) for the front end's layout", w, h, a); front_picture_shape((int)w, (int)h); } }
     // A texture made on first resolution joins the residency set (res_add), which a submission commits; a window texture presented before any submission has used it was still
     // outside the committed set when the display command buffer sampled it. Super Smash Bros. Ultimate presents its window texture in its first frames before drawing into it:
     // the display queue page-faulted (kIOGPUCommandBufferCallbackErrorPageFault) and macOS then ignored every later command buffer of the process, so the window stayed pink
@@ -20861,6 +21011,7 @@ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4]
     // and resolved on the present thread a window texture holding the CPU's data in a pool the CPU can write was uploaded there and aborted the host (t_nvn, whose window textures
     // nothing draws into, since c06d1e79 stopped a sliver of another span from making them the GPU's)
     if (!ev_val && on_sub_thread()) { tex_mtl(t); if (tex_from_storage(t)) up_flush(); }
+    if (t) aspect_win_note(t->serial);   // the textures the game presents: the UI canvas is the target drawn just before one (aspect_canvas_learn)
     static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, present_start);
     link_sync();
     {   // Test switch DM_TEST_LINK_STALL=start seconds,duration seconds: counting from the first present, pause the display link at that point (imitating the display link not calling back while in the foreground) and release it when the duration is up. For verifying the fallback; not set in the product

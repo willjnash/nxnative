@@ -19,3 +19,21 @@ static inline uint64_t dm_pad_face(GCExtendedGamepad *g) {
     if (!dm_pad_labelled(g.controller)) { GCControllerButtonInput *t = a; a = b; b = t; t = x; x = y; y = t; }   // by position: right A, bottom B, top X, left Y
     return (a.isPressed ? DM_BTN_A : 0) | (b.isPressed ? DM_BTN_B : 0) | (x.isPressed ? DM_BTN_X : 0) | (y.isPressed ? DM_BTN_Y : 0);
 }
+
+// DM_TRIGGER_STICK=1: a controller's analogue triggers drive the right stick's vertical axis instead of the ZR / ZL buttons, right trigger up and left trigger down, by how far
+// each is pressed (added to the stick itself, clamped). A Switch controller's ZL / ZR are buttons and its input state has no trigger axis, so a racing game reads an analogue
+// throttle and brake only from a stick: WRC Generations binds Accelerate / Brake to any axis on its Controls page (right stick up / down), with its own deadzone and saturation.
+// Read once; also from Documents/env.txt on the iPhone
+static inline int dm_trigger_stick(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DM_TRIGGER_STICK"); on = e && atoi(e) > 0; }
+    return on;
+}
+// The buttons and right stick Y (-1..1) a controller gives with DM_TRIGGER_STICK on: ZL / ZR cleared, the triggers' values on the stick
+static inline float dm_trigger_stick_y(GCExtendedGamepad *g, uint64_t *m, uint64_t zl, uint64_t zr) {
+    float y = g.rightThumbstick.yAxis.value;
+    if (!dm_trigger_stick()) return y;
+    *m &= ~(zl | zr);
+    y += g.rightTrigger.value - g.leftTrigger.value;
+    return y < -1.f ? -1.f : y > 1.f ? 1.f : y;
+}

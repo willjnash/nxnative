@@ -48,6 +48,7 @@
 #   · Frostbite (EA SPORTS FC 27): the CompiledBytecode resources of the bundles its superbundle tables (.toc) list, in its cas files (Oodle Leviathan, decoded by the game's own decoder in the
 #       Mac host), each a VNVN record with one code area and control section (frostbite.py), see frostbite_jobs and frostbite_shaders
 #   · PDAT (the engine with the namespace phx, Kirby Air Riders): flatbuffer records tagged PMAP, zstd frames in the .dat archives, each holding a program's control sections and code areas, see pdat_jobs and pdat_shaders
+#   · PPKG (Kylotonn's engine, WRC Generations): code areas each directly followed by its control section in the LZ4 frames of the PKGB blocks of its .PKG archives, see ppkg_jobs and ppkg_shaders
 #   · Unreal Engine 3 (Batman: Arkham Knight): shader records in its global shader cache (BMSG) and in the packages (the combined shader cache), whose compressed chunks are Oodle blocks decoded by the game's own decoder in the Mac host, see ue3_body and ue3_shaders
 #   · CIVBSF (Firaxis, Civilization VI / VII): indexed NVBC / GLSLC or code/control payloads, see civbsf_shaders
 #   · Anvil forges (Ubisoft's Anvil, Immortals Fenyx Rising): 'GPUCODEONLY' shader records (code area, then control section) in the forge files' Oodle containers (decoded by the game's own
@@ -1621,6 +1622,58 @@ def pdat_shaders(path, rel, start, end, out):
         if not any(a <= c < b for a, b in frames):
             n = struct.unpack_from('<I', d, c + 0x30)[0] + struct.unpack_from('<I', d, c + 0x44)[0]
             program(d[c:c + n], start + c, f'/{rel}#PMAP')
+
+PPKG, PPKG_BLOCK = b'PPKG', b'PKGB\x04\x22\x4d\x18'   # Kylotonn's archives (WRC Generations' Switch/PKG/*.PKG); a data block: 'PKGB' + an LZ4 frame
+PPKG_READ = 4 << 20   # compressed bytes read at a time while a frame is inflated
+
+def ppkg_jobs(files, parts=64):
+    """Kylotonn's PPKG archives (WRC Generations: 52 of them, 6.1 GB, under Switch/PKG) in byte ranges of about equal length. → ([(path, rel, (PPKG, start, end)), …], the PPKG paths)"""
+    ds = []
+    for p, r in files:
+        with open(p, 'rb') as f: h = f.read(4)
+        if h == PPKG: ds.append((p, r, os.path.getsize(p)))
+    step = max(sum(n for *_, n in ds) // parts, 1 << 24)
+    return [(p, r, (PPKG, a, min(a + step, n))) for p, r, n in ds for a in range(0, n, step)], {p for p, _, _ in ds}
+
+def ppkg_code_shaders(x, label, out):
+    """The shaders in one inflated PPKG entry: each a code area directly followed by its control section (0x880 bytes, +0x704 = the code area's length), after a 0x10-byte record
+    {u32 0x28, code length, code length + 0x28, …}. WRC Generations' shader entries start with 'UNDEFINDENDI' and the names of their constant buffers and samplers.
+    A program's vertex shader and the pixel shader after it form a pair (var_pairs), for the outputs dmsh_build.py pads its vertex shaders with (vs_pad)"""
+    prog = 0
+    for m in re.finditer(re.escape(CTL_MAGIC), x):
+        c = m.start()
+        if c + 0x880 > len(x): continue   # entries are packed back to back, so a shader need not be aligned
+        n = struct.unpack_from('<I', x, c + 0x704)[0]
+        if not 0x80 <= n <= c or n & 0x7f: continue   # a code area is a multiple of 0x80 bytes and lies before its control section
+        code, ctl = x[c - n:c], x[c:c + 0x880]
+        if code[:4] not in (GFX_MAGIC, CS_MAGIC): continue   # the control magic inside other data
+        st = glslc_stage(ctl, code)
+        if st is None or (why := check(label, st, ctl, code)): red(f'{label}: the shader whose control section is at {c:#x} is not one: {why if st else "no stage"}')
+        if st == 'vs': prog += 1   # a program's stages are stored vertex first (record +0x14: 1 vertex, 4 geometry, 2 pixel), so a vertex shader starts the next one
+        out.append((f'{label}#PPKG#var{prog}', st, ctl, code))
+
+def ppkg_shaders(path, rel, start, end, out):
+    """A byte range of a PPKG archive (ppkg_jobs): every data block that starts in it is inflated (its LZ4 frame read until it ends, past the range if need be), and its shaders taken. The entry
+    table (u32 count at +8, table length at +0xc, from +0x30: name length, name, offset, …) is not read: a block is found by what it is, so the base archives and their PATCHnnnn archives are read alike"""
+    import lz4.frame
+    with open(path, 'rb') as f:
+        f.seek(start); d = f.read(end - start)
+        p = d.find(PPKG_BLOCK)
+        mv = memoryview(d)
+        while p >= 0:
+            z = lz4.frame.LZ4FrameDecompressor()
+            q = d.find(PPKG_BLOCK, p + 4); q = len(d) if q < 0 else q
+            try:
+                parts = [z.decompress(mv[p + 4:q])]   # up to the next block (the frame usually ends there), then the rest of the range, then the file past it
+                if not z.eof and q < len(d): parts.append(z.decompress(mv[q:]))
+                f.seek(end)
+                while not z.eof:
+                    b = f.read(PPKG_READ)
+                    if not b: red(f'/{rel}: the block at {start + p:#x} ends before its LZ4 frame does')
+                    parts.append(z.decompress(b))
+            except RuntimeError: parts = None   # 'PKGB' and the frame magic inside another block's data
+            if parts is not None: ppkg_code_shaders(b''.join(parts), f'/{rel}#{start + p:#x}', out)
+            p = d.find(PPKG_BLOCK, p + 4)
 
 ZIP = b'PK\x03\x04'
 VZIP = b'VZIP'   # Star Fox's data.zip: a zip archive behind the engine's own 18 MB index (its "vfs.zip.c"), which zipfile reads through its central directory as any other
@@ -4502,6 +4555,9 @@ def scan_file_in(args):
     if len(args) > 2 and head[:4] == PDAT:   # a byte range of a phx archive (pdat_jobs)
         pdat_shaders(path, rel, args[2][1], args[2][2], found)
         return rel, uniq_keys(found), var_pairs(found), trees
+    if len(args) > 2 and head[:4] == PPKG:   # a byte range of a Kylotonn archive (ppkg_jobs)
+        ppkg_shaders(path, rel, args[2][1], args[2][2], found)
+        return rel, uniq_keys(found), var_pairs(found), trees
     if len(args) > 2 and head[:4] in (ZIP, VZIP) and args[2][0] == ZIP:   # members of a zip archive (zip_jobs)
         zip_shaders(path, rel, args[2][1], found)
         return rel, uniq_keys(found), var_pairs(found), trees
@@ -4791,14 +4847,15 @@ def plan_jobs(files, heads, romfs_v, main_v):
     fb_jobs, fbs = frostbite_jobs(files)   # EA SPORTS FC 27's Frostbite bundles, Oodle Leviathan decoded by the game's own decoder in the Mac host
     fg_jobs, forges = forge_jobs(files)   # Immortals Fenyx Rising's Anvil forges, Oodle decoded by the game's own decoder in the Mac host
     pd_jobs, pdats = pdat_jobs(starting(PDAT))   # Kirby Air Riders' PDAT archives: the PMAP records in byte ranges
+    pg_jobs, ppkgs = ppkg_jobs(starting(PPKG))   # WRC Generations' PPKG archives: their LZ4 blocks in byte ranges
     rp_jobs, rpfs = rpf_jobs(starting(RPF6), main_v)   # Red Dead Redemption's RPF6 archives, their tables decrypted with the key in main (rpf6.py)
     ea_work, ea_paths = ea_jobs(files, heads, romfs_v, main_v)   # EA BIG4 / EASF / NXSHADER archives; keys come from their own version's main
     ls_jobs, lsps = lspk_jobs(files)   # Larian's packages: indexed BSHD programs, without reading unrelated assets
     kt_jobs, kits = kit_jobs(files)   # Unravel TWO's KIT shards: chained LZ4 resources and Phyre effects
     tt_jobs, ttdats = ttdat_jobs(files)   # TT Games' DATs: only indexed .nnx_shaders, Oodle through the game's own decoder
     pk_jobs, pkas = falcom_pka_jobs(starting(FALCOM_PKA))   # PH3/Falcom deduplicated .pka archives (Trails into Reverie)
-    big += ea_work + pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + mv_jobs + d3_jobs + ca_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + fg_jobs + pd_jobs + rp_jobs + ls_jobs + kt_jobs + tt_jobs + pk_jobs
-    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in mvgls and p not in d3s and p not in cascs and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in forges and p not in pdats and p not in rpfs and p not in lsps and p not in kits and p not in ttdats and p not in ea_paths and p not in pkas]
+    big += ea_work + pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + mv_jobs + d3_jobs + ca_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + fg_jobs + pd_jobs + rp_jobs + ls_jobs + kt_jobs + tt_jobs + pk_jobs + pg_jobs
+    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in paks and p not in ppkgs and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in mvgls and p not in d3s and p not in cascs and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in forges and p not in pdats and p not in rpfs and p not in lsps and p not in kits and p not in ttdats and p not in ea_paths and p not in pkas]
     return big, files
 
 

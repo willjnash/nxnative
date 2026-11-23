@@ -13,6 +13,11 @@ static inline void front_hud_env(void) {
 void front_run(void (*guest)(void));
 // The CAMetalLayer the graphics backend presents frames to (NULL when there is no window)
 void *front_metal_layer(void);
+// Anamorphic game output: the frontend reports the drawable's pixel size. Supported, build-gated game patches use
+// its wider-than-16:9 ratio; unsupported games and DM_WIDESCREEN=0 retain their own framing. Both calls are thread-safe.
+// The effective ratio is 0 until the game's camera writer has applied the override (not merely when one is requested).
+void dm_game_aspect_drawable(double width, double height);
+float dm_game_aspect(void);
 // The highest refresh rate of the screen the game is shown on in Hz, 0 = not known (front_mac.m: the window's screen; front_ios.m: the game view's screen, 60 in Low Power Mode). Any thread
 int front_screen_max_fps(void);
 // The screen's native refresh rate before front_screen_match temporarily switched it to a lower fixed rate in fullscreen (front_mac.m; on iOS, same as front_screen_max_fps). Any thread
