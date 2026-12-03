@@ -20,6 +20,12 @@ static inline uint64_t dm_pad_face(GCExtendedGamepad *g) {
     return (a.isPressed ? DM_BTN_A : 0) | (b.isPressed ? DM_BTN_B : 0) | (x.isPressed ? DM_BTN_X : 0) | (y.isPressed ? DM_BTN_Y : 0);
 }
 
+// DM_BTN_ZL / ZR of the pad's triggers, pressed above a quarter of their travel. GameController's isPressed is true for an Xbox controller's LT resting at about 0.06, which held
+// ZL (PR #2504: Ocarina of Time's Z-targeting stuck on); a Switch trigger is a button, so the analogue value is read with a threshold. Mac and iOS alike.
+static inline uint64_t dm_pad_triggers(GCExtendedGamepad *g) {
+    return (g.leftTrigger.value > 0.25f ? DM_BTN_ZL : 0) | (g.rightTrigger.value > 0.25f ? DM_BTN_ZR : 0);
+}
+
 // DM_TRIGGER_STICK=1: a controller's analogue triggers drive the right stick's vertical axis instead of the ZR / ZL buttons, right trigger up and left trigger down, by how far
 // each is pressed (added to the stick itself, clamped). A Switch controller's ZL / ZR are buttons and its input state has no trigger axis, so a racing game reads an analogue
 // throttle and brake only from a stick: WRC Generations binds Accelerate / Brake to any axis on its Controls page (right stick up / down), with its own deadzone and saturation.
