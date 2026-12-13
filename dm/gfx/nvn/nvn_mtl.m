@@ -50,8 +50,10 @@ __asm__(".linker_option \"-lz\"");   // system libz: reads compressed pso_manife
 #include "nvn_timestamp.h"
 #include "nvn_pso_ds.h"
 #include "msl_image.h"
+#include "nvn_aspect.h"
 #include "dmsh_chain.h"   // DMSH_CHAIN: the translation chain version of the B shader library expected by this source tree, one for every game (beside this file, tools/dmsh_chain.py --header)
 #include "game_profile.h"   // game profile constants (profile id, the profile's switches)
+static const char g_aspect_ui_prefixes[][9] = DM_GAME_ASPECT_UI_PREFIXES;
 // Texture slot table per stage: 0-127 the combined handles (nvnCommandBufferBindTexture), 128-255 the separate texture binds (NVN_SEPTEX_SLOT0, nvn_obj.h)
 #define NTEX 256
 // The NVN driver's constant segments c0 and c2 (byte offsets, slot counts) and the binding kinds of the shader reflection have one definition, which the shader build reads too (dmsh_build.py through dmsh_abi.py)
@@ -4153,8 +4155,20 @@ static BOOL obj_is_tex(id object) {
     return is_texture;
 }
 
+__attribute__((weak)) void dm_game_aspect_drawable(double width, double height) { (void)width; (void)height; }
+__attribute__((weak)) float dm_game_aspect(void) { return 0; }   // Graphics tests do not link the loader's supported-build / camera acknowledgement gate.
 static int g_red_once[190];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
 #define RED_ONCE(k, ...) do { _Static_assert((k) < sizeof g_red_once / sizeof *g_red_once, "a RED_ONCE key past g_red_once: raise its size"); if (!g_red_once[k]++) MLOG("[RED] " __VA_ARGS__); } while (0)
+// The Metal textures shaders last wrote as images (base textures, the last 64), with the order of the writes: bc_twin_sync takes the twin a shader wrote last, of the uncompressed
+// textures over a BC texture's storage (WRC Generations' encoder writes a cube's blocks through a 2D array; the cube made over the same bytes is never written). Encoding thread only
+static struct { const void *t; uint64_t seq; } g_imgw[64]; static uint64_t g_imgw_seq; static unsigned g_imgw_next;
+static const void *imgw_base(id<MTLTexture> t) { id<MTLTexture> b = t; while (b.parentTexture) b = b.parentTexture; return (__bridge const void *)b; }
+static void imgw_note(id<MTLTexture> t) {
+    if (!t) return; const void *p = imgw_base(t);
+    for (int i = 0; i < 64; i++) if (g_imgw[i].t == p) { g_imgw[i].seq = ++g_imgw_seq; return; }
+    g_imgw[g_imgw_next++ % 64] = (__typeof__(g_imgw[0])){p, ++g_imgw_seq};
+}
+static uint64_t imgw_seq(id<MTLTexture> t) { const void *p = imgw_base(t); for (int i = 0; i < 64; i++) if (g_imgw[i].t == p) return g_imgw[i].seq; return 0; }
 // NVN vertex streams 0–15 → Metal vertex buffer slots: 0–13 go to 16–29 (30 is the constant fallback buffer), 14 and 15 to 14 and 15. Metal has only the 31 slots 0–30; translated shaders use only buffer(0) (the argument buffer),
 // and the host's own vertex functions read no vertex buffers. 13 Sentinels uses stream 15, and the old 16 + stream went out of range (Metal assertion: buffer index (31) must be < 31)
 #define VB_SLOT(st) ((st) < 14 ? 16 + (st) : (st))
@@ -8219,6 +8233,39 @@ void mtl_ab_gpu(uint64_t f, double gpu_ms, double frame_ms) {
 }
 
 static uint64_t g_sd_dead_bytes, g_sd_n_dead, g_sd_n_all;
+// Final UI canvas (PR #817): the last depth-free 16:9 packed (BOTW) or float (TOTK) target before a draw to a texture the game presents. Adapted from
+// MacNativeGames (MIT; nvn_aspect.h). Remember confirmed geometry too: transient targets must be recognized before their UI, not at the later
+// swapchain pass. Only camera acknowledgement gates this shared mechanism. The presented textures are noted by present_enqueue (aspect_win_note)
+static uint64_t g_aspect_win[16]; static unsigned g_aspect_win_n;
+static void aspect_win_note(uint64_t ser) {
+    unsigned n = __atomic_load_n(&g_aspect_win_n, __ATOMIC_ACQUIRE);
+    for (unsigned i = 0; i < n && i < 16; i++) if (__atomic_load_n(&g_aspect_win[i], __ATOMIC_RELAXED) == ser) return;
+    if (n < 16) { __atomic_store_n(&g_aspect_win[n], ser, __ATOMIC_RELAXED); __atomic_store_n(&g_aspect_win_n, n + 1, __ATOMIC_RELEASE); }
+}
+static int aspect_win_is(uint64_t ser) {
+    unsigned n = __atomic_load_n(&g_aspect_win_n, __ATOMIC_ACQUIRE);
+    for (unsigned i = 0; i < n && i < 16; i++) if (__atomic_load_n(&g_aspect_win[i], __ATOMIC_RELAXED) == ser) return 1;
+    return 0;
+}
+static uint64_t g_aspect_canvas, g_aspect_last_canvas;
+static NSUInteger g_aspect_canvas_w, g_aspect_canvas_h, g_aspect_last_w, g_aspect_last_h;
+static int pf_is_float(MTLPixelFormat f);
+static void aspect_canvas_learn(MTL4RenderPassDescriptor *pd) {
+    if (!(dm_game_aspect() > 0) || R.rt.n < 1 || !R.rt.color[0]) return;
+    const tex_t *t = R.rt.color[0];
+    id<MTLTexture> c = pd.colorAttachments[0].texture;
+    if (aspect_win_is(t->serial)) {
+        if (g_aspect_last_canvas) {
+            g_aspect_canvas = g_aspect_last_canvas;
+            g_aspect_canvas_w = g_aspect_last_w; g_aspect_canvas_h = g_aspect_last_h;
+        }
+    } else if (c && nvn_aspect_canvas_candidate(c.width, c.height, pd.colorAttachments[0].level,
+               pd.depthAttachment.texture != nil, c.pixelFormat == MTLPixelFormatRGB10A2Unorm || pf_is_float(c.pixelFormat))) {
+        g_aspect_last_canvas = t->serial; g_aspect_last_w = c.width; g_aspect_last_h = c.height;
+        if (c.width == g_aspect_canvas_w && c.height == g_aspect_canvas_h)
+            g_aspect_canvas = t->serial;
+    }
+}
 static void sd_finish(void);
 static int pf_is_float(MTLPixelFormat f) {   // Float color formats that can store NaN (sentinel choice for the load-elision probe; RGB9E5 cannot store NaN and does not count)
     switch (f) { case MTLPixelFormatR16Float: case MTLPixelFormatRG16Float: case MTLPixelFormatRGBA16Float: case MTLPixelFormatR32Float:
@@ -8907,6 +8954,7 @@ static void *rp_begin_ex_(int clear_only) {
         NSUInteger w = 0, h = 0;
         if (rpa_scan(g_pass.tw, g_pass.th, &w, &h)) { pd.renderTargetWidth = w; pd.renderTargetHeight = h; g_rp_aw = w; g_rp_ah = h; }
     }
+    aspect_canvas_learn(pd);   // widescreen: remember the UI canvas (the last 16:9 target before a presented one)
     if (g_vis_on) {
         // Slots used up (one submission exceeds VIS_SLOTS counting passes): continue in a new overflow buffer. A ring buffer must not be retired (it is still used in rotation, and retiring removes it from the residency set); only a previous overflow buffer is
         if (!g_vis) vis_take();
@@ -9180,6 +9228,7 @@ static void shmap_read(void) {
     int early_read_only;   // the early depth entry can discard and requires a read-only test
     uint16_t tf_stride[4]; uint32_t cb_ext[16], sb_ro; nvn_refl rf; id<MTLArgumentEncoder> ae; NSUInteger arg_len; int stage, layer_out, viewport_mask; const char *builtin; uint64_t logged; char key[24]; id<MTLBuffer> c1buf; uint64_t c1_gpu; size_t c1off;
     NSDictionary *rtMetadata;   // immutable RT runtime/catalog JSON, present only for the universal RT library
+    int aspect_ui_layout;   // immutable profile classification, set once with key in shader_load (PR #817)
     uint32_t geo_vertices, geo_invocations, geo_output, geo_stride, geo_index_stride;
     uint8_t mesh_kind, mesh_notask; uint16_t mesh_threads, mesh_payload;   // an NVN2 task (1) or mesh (2) shader, a mesh shader with no task, its workgroup's threads, its payload's bytes (dmsh_meshstage.py)
     id<MTLFunction> mesh_obj;   // a mesh shader with no task: the object function that launches its workgroups in blocks of DMSH_MESH_GRID (dmsh_meshstage.py main0_o)
@@ -9751,6 +9800,7 @@ static NvShader *shader_load_z(NSString *pc, int stage, int layer, int zero, uin
     o->fn = fn_load(lib, entry, &fe);
     if (!o->fn && fe) { MLOG("[RED] shader %s: specializing its function constants failed: %s", pc.UTF8String, fe.localizedDescription.UTF8String); o->fn = [lib newFunctionWithName:entry]; }
     o->stage = stage; strlcpy(o->key, pc.UTF8String, sizeof o->key); o->ventry = entry;
+    if (stage == 0) o->aspect_ui_layout = nvn_aspect_ui_prefix(o->key, g_aspect_ui_prefixes, DM_GAME_ASPECT_UI_PREFIX_COUNT);
     if (stage == 0 && !layer) {   // the same entry point in the side libraries <key>_bp and <key>_bv (pull_load, vin_fn), by the names the reflection gives them
         o->pentry = side_entry(j[@"pull"], ez ? @"entry_z" : @"entry", entry);
         o->wlentry = side_entry(j[@"pull"], ez ? @"entry_z_wl" : @"entry_wl", [entry stringByAppendingString:@"_wl"]);
@@ -23304,7 +23354,10 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     if (g_enc && g_vis_counting && g_vis_need && g_vis_n >= VIS_SLOTS) rp_end();   // this draw's query needs a slot and the buffer is bound for the whole pass: the next pass begins with a new one (rp_begin_ex)
     if (g_enc && g_rp_aw && (!R.has_sc || (long)R.sc.x + R.sc.w > (long)g_rp_aw || (long)R.sc.y + R.sc.h > (long)g_rp_ah)) rp_end();   // leaves the pass's render area
     fb_prepare(pr);   // same-pass feedback sampling: copy the snapshot first (see fb_prepare)
-    if (R.has_sc && !g_enc && !S.rast_discard) {
+    // Canvas UI scissors are transformed below; an originally off-canvas
+    // rectangle can become visible after squeezing and cannot be rejected here.
+    if (R.has_sc && !g_enc && !S.rast_discard &&
+        !(dm_game_aspect() > 0 && R.rt.n > 0 && R.rt.color[0] && R.rt.color[0]->serial == g_aspect_canvas)) {
         NSUInteger tw0 = 0, th0 = 0; rt_dims(&tw0, &th0);
         long x0 = R.sc.x < 0 ? 0 : R.sc.x, y0 = R.sc.y < 0 ? 0 : R.sc.y, x1 = (long)R.sc.x + R.sc.w, y1 = (long)R.sc.y + R.sc.h;
         if (x1 > (long)tw0) x1 = tw0; if (y1 > (long)th0) y1 = th0;
@@ -23385,6 +23438,25 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     else if (g_dss_dirty || cur_ds_pass != g_pass.serial) { cur_ds = dss_get(g_pass.hd, g_pass.hs); cur_ds_pass = g_pass.serial; g_dss_dirty = 0; }
     if (cur_ds != g_enc_dss) { enc_r_dss(en, cur_ds); g_enc_dss = cur_ds; }
     NSUInteger tw = g_pass.tw, th = g_pass.th;
+    double aspect_x = 1, aspect_y = 1;   // widescreen: layout quads on the UI canvas squeezed back to 16:9 proportions around its centre (nvn_aspect.h)
+    double effective_aspect = dm_game_aspect();
+    if (effective_aspect > 0 && R.rt.n > 0 && R.rt.color[0] && R.rt.color[0]->serial == g_aspect_canvas) {
+        // The menus' blurred scene is a quad too: its first fragment texture
+        // is a GPU-rendered 16:9 picture, not a layout image. Keep it full width.
+        int scene_picture = 0, tid = (int)(S.tex[1][0] & 0xfffff);
+        os_unfair_lock_lock(&g_rmu);
+        if (tid > 0 && tid < g_ntreg && g_treg[tid].ok) {
+            const tex_t *t = &g_treg[tid].t;
+            scene_picture = t->d.width >= 320 && t->d.height &&
+                fabs((double)t->d.width / t->d.height * 9 / 16 - 1) < 0.02 && mtl_tex_gpu_owned(t->serial);
+        }
+        os_unfair_lock_unlock(&g_rmu);
+        if (nvn_aspect_ui_draw(1, dw ? dw->count : di ? di->count : 0, scene_picture) &&
+            nvn_aspect_ui_shader(pf_is_float(g_pass.cfmt[0]), pr->sh[0] && pr->sh[0]->aspect_ui_layout))
+            nvn_aspect_ui_scale(effective_aspect, &aspect_x, &aspect_y);
+    }
+    static int g_ed_aspect;   // the last draw's viewport / scissor were squeezed: the next one sets its own again, squeezed or not
+    int aspect_on = aspect_x != 1 || aspect_y != 1;
     {
         int pos_far = pr->sh[0] && pr->sh[0]->rf.pos_far && !pr->sh[2] && !pr->sh[3] && !pr->sh[4];
         int vp_oll = vp_origin_ll();
@@ -23393,6 +23465,8 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
         if (vp_oll != g_ed.vp_oll) ed_need |= ED_VP;
         if (g_queue_origin_ll != g_ed.q_oll) ed_need |= ED_WIND;
         if (__builtin_expect(g_wl.on || S.dbnd.on || pc_tp() != g_pc_rep_tp, 0)) ed_need = ED_ALL_DYN;
+        if (aspect_on || g_ed_aspect) ed_need |= ED_VP | ED_SC;
+        g_ed_aspect = aspect_on;
         if (ed_need) {
             // Each face has its own reference value (SetStencilRef takes a face), as it has its own compare function, operations and masks in dss_get
             // (docs/reference/rendering.md, "Front and back stencil reference values")
@@ -23403,6 +23477,10 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
             // Viewport / scissor (clamped within the target size)
             if (ed_need & ED_VP) {
                 MTLViewport v = S.has_vp ? (MTLViewport){S.vp[0][0], S.vp[0][1], S.vp[0][2], S.vp[0][3], S.dr[0], S.dr[1]} : (MTLViewport){0, 0, tw, th, 0, 1};
+                if (aspect_on) {
+                    nvn_aspect_rect ar = nvn_aspect_ui_rect((nvn_aspect_rect){v.originX, v.originY, v.width, v.height}, tw, th, aspect_x, aspect_y);
+                    v.originX = ar.x; v.originY = ar.y; v.width = ar.w; v.height = ar.h;
+                }
                 if (vp_oll) { v.originY += v.height; v.height = -v.height; }   // the viewport command's recording device origin
                 // Viewport swizzle: NEGATIVE_Y negates clip y, the same as the viewport flipped about its centre; facing is decided after it on the GPU as in Metal, so the winding stays.
                 // Other swizzles (axis exchanges, negated x / z / w) are no viewport change and are drawn unswizzled
@@ -23415,7 +23493,10 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
             if (ed_need & ED_SC) {
                 MTLScissorRect sc = {0, 0, tw, th};
                 if (R.has_sc && !S.rast_discard) {   // raster state cannot suppress vertex storage writes
-                    long x0 = R.sc.x < 0 ? 0 : R.sc.x, y0 = R.sc.y <= 0 ? 0 : R.sc.y, x1 = (long)R.sc.x + R.sc.w, y1 = (long)R.sc.y + R.sc.h;
+                    long sx0 = R.sc.x, sy0 = R.sc.y, sx1 = (long)R.sc.x + R.sc.w, sy1 = (long)R.sc.y + R.sc.h;
+                    if (aspect_x != 1) { sx0 = lround(tw / 2.0 + (sx0 - tw / 2.0) * aspect_x); sx1 = lround(tw / 2.0 + (sx1 - tw / 2.0) * aspect_x); }
+                    if (aspect_y != 1) { sy0 = lround(th / 2.0 + (sy0 - th / 2.0) * aspect_y); sy1 = lround(th / 2.0 + (sy1 - th / 2.0) * aspect_y); }
+                    long x0 = MAX(sx0, 0), y0 = MAX(sy0, 0), x1 = sx1, y1 = sy1;
                     if (x1 > (long)tw) x1 = tw; if (y1 > (long)th) y1 = th;
                     if (x1 <= x0 || y1 <= y0) { PD("Z %llu draw skipped: empty scissor (%d,%d %dx%d, target %lux%lu)", g_stat_pass, R.sc.x, R.sc.y, R.sc.w, R.sc.h, (unsigned long)tw, (unsigned long)th); return; }
                     sc = (MTLScissorRect){(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)};
@@ -27421,14 +27502,12 @@ static id<MTLTexture> present_raw_src(id<MTLTexture> src) {
     if (!v) { RED_ONCE(69, "present: cannot create a non-sRGB view of the sRGB swapchain texture (format %lu); presenting the decoded values", (unsigned long)src.pixelFormat); return src; }
     return v;
 }
-// The rectangle of the canvas (dw x dh) the picture (pw x ph) is drawn into: the picture's aspect ratio kept and centred, black bars in the rest (no stretching when the screen's ratio
-// differs from the game's, e.g. iPhone about 19.5:9 against the game's 16:9); when the ratios differ by under 1 % (the remainder from a game width that is a multiple of 8 in the
-// full-screen setup, e.g. 1952x900 against 2868x1320 differs by 0.17 %) the whole canvas, leaving no border of a few pixels
-static MTLViewport present_viewport(double pw, double ph, double dw, double dh) {
-    double s = fmin(dw / pw, dh / ph), w = round(pw * s), h = round(ph * s);   // the size first: pw * s can land a hair over the canvas (1600 * 1710 / 1600 = 1710.0000000000002) and floor of half the negative rest put the picture at x = -1, its first column off the left edge
-    MTLViewport vp = {floor((dw - w) / 2), floor((dh - h) / 2), w, h, 0, 1};
-    if (fabs((dw / dh) / (pw / ph) - 1) < 0.01) vp = (MTLViewport){0, 0, dw, dh, 0, 1};
-    return vp;
+// The rectangle of the canvas (dw x dh) the picture (cw x ch) is drawn into, by every present encoder (MetalFX and offscreen captures too): nvn_aspect_present. Without an
+// acknowledged camera aspect, the picture's aspect ratio kept and centred, black bars in the rest (iPhone about 19.5:9 against the game's 16:9), the whole canvas when the ratios
+// differ by under 1 %. With one (the widescreen camera, dm_game_aspect), the anamorphic 16:9 source is shown at that ratio
+static MTLViewport present_viewport(double cw, double ch, double dw, double dh) {
+    nvn_aspect_rect r = nvn_aspect_present(cw, ch, dw, dh, dm_game_aspect());
+    return (MTLViewport){r.x, r.y, r.w, r.h, 0, 1};
 }
 // The shape the picture is shown in, whatever part of the texture it comes from. The Switch's compositor stretches a buffer's crop to the layer, so a crop only picks texels: Super
 // Mario Galaxy 2 draws its storybook cutscenes anamorphically into 1200x960 of a 1920x1080 swapchain (800x640 handheld). The layer fills the display, 16:9, unless the game sized it
@@ -28059,8 +28138,8 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
     if (!src) return 0;
     // The picture's shape for the front end's layout (front.h front_picture_shape): reported when its width / height changes by more than 0.1 %, not on a size change of the same
     // shape (1280x720 handheld, 1920x1080 docked)
-    { static double last; double w, h; present_shape(src, crop, &w, &h); double a = w / h;
-      if (fabs(a - last) > last * 0.001) { last = a; MLOG("present: picture shape %.0fx%.0f (%.3f:1) for the front end's layout", w, h, a); front_picture_shape((int)w, (int)h); } }
+    { static double last; static float last_effective; double w, h; present_shape(src, crop, &w, &h); double a = w / h; float effective = dm_game_aspect();   // a camera acknowledgement change re-lays out too (PR #817)
+      if (fabs(a - last) > last * 0.001 || effective != last_effective) { last = a; last_effective = effective; MLOG("present: picture shape %.0fx%.0f (%.3f:1) for the front end's layout", w, h, a); front_picture_shape((int)w, (int)h); } }
     // A texture made on first resolution joins the residency set (res_add), which a submission commits; a window texture presented before any submission has used it was still
     // outside the committed set when the display command buffer sampled it. Super Smash Bros. Ultimate presents its window texture in its first frames before drawing into it:
     // the display queue page-faulted (kIOGPUCommandBufferCallbackErrorPageFault) and macOS then ignored every later command buffer of the process, so the window stayed pink
@@ -29272,6 +29351,7 @@ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4]
         src = tex_made(t);
     }
     if (!src) { pres_seen_frame(atomic_load(&g_cur_frame)); return 0; }
+    aspect_win_note(t->serial);   // the textures the game presents: the UI canvas is the target drawn just before one (aspect_canvas_learn)
     static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, present_start);
     link_sync();
     {   // Test switch DM_TEST_LINK_STALL=start seconds,duration seconds: counting from the first present, pause the display link at that point (imitating the display link not calling back while in the foreground) and release it when the duration is up. For verifying the fallback; not set in the product

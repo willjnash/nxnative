@@ -5,7 +5,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-typedef struct { CGRect game, controls; BOOL separated, topSafeOnly, customPicture; } DmLayout;
+typedef struct { CGRect game, controls; BOOL separated, topSafeOnly, customPicture; CGRect drawable; CGFloat sourceAspect; } DmLayout;   // drawable: the Metal view (a wider landscape canvas for the widescreen camera, else game); sourceAspect: the presented picture's physical shape
 
 // Rotation (DM_ROTATION, a launcher and in-game menu setting): auto, landscape or portrait. auto gives `automatic`: every orientation for the view controllers, so the app's own list
 // decides, and for the app (front_ios_app_orientations) its Info.plist list for the device: the phone's two landscapes, the iPad's four. landscape locks the two landscapes, portrait
@@ -23,12 +23,19 @@ static inline UIEdgeInsets dm_game_safe_insets(CGRect bounds, UIEdgeInsets inset
 // The picture's width / height before the game's first present (front.h front_picture_shape gives the real one: a taller shape under DM_SCREEN_ASPECT, 1920x1344)
 #define DM_PICTURE_16_9 (16.0 / 9.0)
 
+// A request is not a picture shape. Only the camera's effective ACK may override the actual presented source.
+static inline CGFloat dm_picture_aspect(double effective, CGFloat source) {
+    if (effective > 0 && isfinite(effective)) return effective;
+    return source > 0 && isfinite(source) ? source : DM_PICTURE_16_9;
+}
+
 // The largest centered rectangle of the picture's shape (aspect = width / height) in b
 static inline CGRect dm_aspect_fit(CGRect b, CGFloat aspect) {
     CGFloat w = b.size.width, h = b.size.height;
     if (w <= 0 || h <= 0 || aspect <= 0) return CGRectZero;
     if (w / h > aspect) w = h * aspect; else h = w / aspect;
-    return CGRectMake(floor(CGRectGetMidX(b) - w / 2), floor(CGRectGetMidY(b) - h / 2), w, h);
+    // Round inside the canvas, not in its parent's coordinates: Fill may place the canvas at a fractional origin.
+    return CGRectMake(b.origin.x + floor((b.size.width - w) / 2), b.origin.y + floor((b.size.height - h) / 2), w, h);
 }
 
 static inline CGRect dm_horizontal_division(CGRect b, CGRect division) {
@@ -44,7 +51,9 @@ static inline CGRect dm_horizontal_division(CGRect b, CGRect division) {
 }
 
 static inline DmLayout dm_layout(CGRect b, UIEdgeInsets insets, BOOL partiallyOpen, CGRect division, CGFloat aspect) {
-    DmLayout l = { dm_aspect_fit(b, aspect), b, NO, NO, NO };
+    aspect = dm_picture_aspect(0, aspect);
+    CGRect game = dm_aspect_fit(b, aspect);
+    DmLayout l = { game, b, NO, NO, NO, game, aspect };
     if (CGRectIsEmpty(b)) return l;
     division = dm_horizontal_division(b, division);
     BOOL portrait = b.size.height > b.size.width;
@@ -56,16 +65,25 @@ static inline DmLayout dm_layout(CGRect b, UIEdgeInsets insets, BOOL partiallyOp
     CGRect lower = CGRectMake(CGRectGetMinX(b), CGRectGetMaxY(division), b.size.width,
                              CGRectGetMaxY(b) - CGRectGetMaxY(division));
     if (upper.size.height <= 0 || CGRectGetMaxY(safe) <= CGRectGetMinY(lower)) return l;
-    l.game = dm_aspect_fit(upper, aspect); l.controls = lower; l.separated = YES;
+    l.game = dm_aspect_fit(upper, aspect); l.drawable = l.game; l.controls = lower; l.separated = YES;
     return l;
 }
 
 // The picture is on a TV (front_ios.m DmTVSceneDelegate): the controls take the whole view and no touch goes to the game's touch screen (the game is docked there).
-static inline DmLayout dm_layout_pad_only(CGRect b) { return (DmLayout){ CGRectZero, b, NO, NO, NO }; }
+static inline DmLayout dm_layout_pad_only(CGRect b) { return (DmLayout){ CGRectZero, b, NO, NO, NO, CGRectZero, DM_PICTURE_16_9 }; }
+
+// The Metal view's rectangle (widescreen, DM_WIDESCREEN): a fitted landscape overlay on a screen wider than 16:9 reserves the whole width, so a game whose camera
+// acknowledges that ratio (dm_game_aspect) can fill it; until then the picture keeps its bars inside it (nvn_aspect_present). A taller source (DM_SCREEN_ASPECT),
+// portrait and tabletop splits keep the fitted picture. aspect is the physical presented source; dm_layout_touch_rect applies the current camera within the canvas
+static inline DmLayout dm_layout_picture(DmLayout l, CGRect b, CGFloat aspect) {
+    l.sourceAspect = dm_picture_aspect(0, aspect);
+    l.drawable = !l.separated && l.sourceAspect >= DM_PICTURE_16_9 && b.size.height > 0 && b.size.width / b.size.height > DM_PICTURE_16_9 ? b : l.game;
+    return l;
+}
 
 // Custom landscape viewport (DM_VIEWPORT_CUSTOM): scales the fitted landscape picture to 60–100% and moves it within b by signed
 // fractions of the available travel on each axis (-1 left/top, 0 center, 1 right/bottom), keeping its aspect ratio and the overlay controls in place.
-// Portrait, tabletop/fold splits and TV pad-only layouts stay fitted.
+// Portrait, tabletop/fold splits and TV pad-only layouts stay fitted. Its picture is its Metal view too: no widescreen canvas
 static inline DmLayout dm_layout_custom_picture(DmLayout l, CGRect b, CGFloat scale, CGFloat x, CGFloat y) {
     if (l.separated || b.size.width <= b.size.height || CGRectIsEmpty(l.game)) return l;
     scale = isfinite(scale) ? fmin(fmax(scale, 0.6), 1) : 1;
@@ -75,8 +93,21 @@ static inline DmLayout dm_layout_custom_picture(DmLayout l, CGRect b, CGFloat sc
     CGFloat left = CGRectGetMinX(b), top = CGRectGetMinY(b);
     CGFloat freeX = fmax(b.size.width - w, 0), freeY = fmax(b.size.height - h, 0);
     l.game = CGRectMake(left + freeX * (1 + x) / 2, top + freeY * (1 + y) / 2, w, h);
+    l.drawable = l.game;
     l.customPicture = YES;
     return l;
+}
+
+// The picture's rectangle for touches, re-read at touch delivery: the camera's acknowledged aspect (dm_game_aspect) inside the Metal view, else the physical source.
+// Zero acknowledgement means the physical source, not a stale wider picture cached by an earlier layout
+static inline CGRect dm_layout_touch_rect(DmLayout l, double effective) {
+    if (CGRectIsEmpty(l.drawable)) return l.game;
+    CGFloat aspect = dm_picture_aspect(effective, l.sourceAspect);
+    CGRect b = l.drawable;
+    if (fabs((b.size.width / b.size.height) / aspect - 1) < 0.01) return b;
+    CGRect picture = dm_aspect_fit(b, aspect);
+    picture.size.width = round(picture.size.width); picture.size.height = round(picture.size.height);
+    return picture;
 }
 
 // Whether a touch at p can begin a game touch-screen contact: separated and custom-viewport layouts restrict starts to the picture rectangle

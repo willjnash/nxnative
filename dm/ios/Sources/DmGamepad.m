@@ -320,7 +320,7 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
 
 // ---- Layout (points; computed inside the safe area) ----
 - (void)arrange:(DmLayout)layout {
-    if (CGRectEqualToRect(_layout.controls, layout.controls) && CGRectEqualToRect(_layout.game, layout.game) && _layout.separated == layout.separated && _layout.topSafeOnly == layout.topSafeOnly && _layout.customPicture == layout.customPicture) return;
+    if (CGRectEqualToRect(_layout.controls, layout.controls) && CGRectEqualToRect(_layout.game, layout.game) && CGRectEqualToRect(_layout.drawable, layout.drawable) && _layout.separated == layout.separated && _layout.topSafeOnly == layout.topSafeOnly && _layout.customPicture == layout.customPicture) return;
     [self reset];   // A finger held across a pose change must not leave a key or game touch stuck.
     _layout = layout;
     [self setNeedsLayout];
@@ -530,8 +530,9 @@ static CGFloat rectDist(CGPoint p, CGRect r) {
     _stickShown = stick;
 }
 // Touches no control takes go to the game's touch screen, normalized on front_ios.m's actual 16:9 viewport (including portrait and tabletop splits): Super Mario Galaxy's pointer in handheld mode (profile op_mode). The host reports them only in handheld mode, as on the Switch (hle_hid.c touch_read)
+// The picture rectangle is re-read at each touch (dm_layout_touch_rect): the camera's acknowledged widescreen aspect, else the physical source; a new drawable alone never widens it
 - (void)pushGame {
-    CGRect b = _layout.game;
+    CGRect b = dm_layout_touch_rect(_layout, dm_game_aspect());
     if (b.size.width <= 0 || b.size.height <= 0) { dm_touch_set(NULL, 0); return; }
     dm_touch t[16]; int n = 0;
     for (int i = 0; i < 16; i++) if (_game[i]) {
@@ -541,7 +542,8 @@ static CGFloat rectDist(CGPoint p, CGRect r) {
     dm_touch_set(t, n);
 }
 - (BOOL)gameBegin:(UITouch *)t {
-    if (!dm_game_touch_begins(_layout, [t locationInView:self])) return NO;
+    DmLayout touch = _layout; touch.game = dm_layout_touch_rect(_layout, dm_game_aspect());
+    if (!dm_game_touch_begins(touch, [t locationInView:self])) return NO;
     for (int i = 0; i < 16; i++) if (!_game[i]) { _game[i] = t; [_owner setObject:@(C_GAME | (uint64_t)i << 8) forKey:t]; return YES; }
     return NO;
 }
@@ -767,12 +769,15 @@ static void read_pad(GCController *c) {
     _Static_assert(DM_BTN_A == 1u << B_A && DM_BTN_B == 1u << B_B && DM_BTN_X == 1u << B_X && DM_BTN_Y == 1u << B_Y, "face button bits");
     uint64_t m = dm_pad_face(g);   // by position, a Nintendo pad by its labels
     #define K(btn, bit) if (btn.isPressed) m |= 1ull << bit
-    K(g.leftShoulder, B_L); K(g.rightShoulder, B_R); K(g.leftTrigger, B_ZL); K(g.rightTrigger, B_ZR);
+    K(g.leftShoulder, B_L); K(g.rightShoulder, B_R);
+    _Static_assert(DM_BTN_ZL == 1u << B_ZL && DM_BTN_ZR == 1u << B_ZR, "trigger bits");
+    m |= dm_pad_triggers(g);   // above a quarter of their travel, as on the Mac (PR #2504)
     K(g.buttonMenu, B_PLUS); if (g.buttonOptions) K(g.buttonOptions, B_MINUS);
     if (g.leftThumbstickButton) K(g.leftThumbstickButton, B_LS); if (g.rightThumbstickButton) K(g.rightThumbstickButton, B_RS);
     K(g.dpad.left, B_LEFT); K(g.dpad.up, B_UP); K(g.dpad.right, B_RIGHT); K(g.dpad.down, B_DOWN);
     #undef K
-    pad_report(c, m, g.leftThumbstick.xAxis.value, g.leftThumbstick.yAxis.value, g.rightThumbstick.xAxis.value, g.rightThumbstick.yAxis.value);
+    float ry = dm_trigger_stick_y(g, &m, 1ull << B_ZL, 1ull << B_ZR);   // DM_TRIGGER_STICK: the analogue triggers on the right stick (pad_apple.h)
+    pad_report(c, m, g.leftThumbstick.xAxis.value, g.leftThumbstick.yAxis.value, g.rightThumbstick.xAxis.value, ry);
 }
 // Returns YES on first registration, so a controller waiting to join is logged once.
 static int s2pad_blocked(void);

@@ -467,9 +467,7 @@ static void pad_read(GCExtendedGamepad *g) {
     uint64_t m = dm_pad_face(g);   // by position, a Nintendo pad by its labels
     #define K(btn, bit) if (btn.isPressed) m |= bit
     K(g.leftShoulder, DM_BTN_L); K(g.rightShoulder, DM_BTN_R);
-    // Work around nonzero resting values (Xbox LT about 0.06 with isPressed true): digital Switch triggers actuate above 25% (PR #2504).
-    if (g.leftTrigger.value > 0.25f) m |= DM_BTN_ZL;
-    if (g.rightTrigger.value > 0.25f) m |= DM_BTN_ZR;
+    m |= dm_pad_triggers(g);   // above a quarter of their travel (PR #2504)
     K(g.buttonMenu, DM_BTN_PLUS); K(g.buttonOptions, DM_BTN_MINUS); K(g.leftThumbstickButton, DM_BTN_LS); K(g.rightThumbstickButton, DM_BTN_RS);   // nil on pads without them: not pressed
     K(g.dpad.left, DM_BTN_LEFT); K(g.dpad.up, DM_BTN_UP); K(g.dpad.right, DM_BTN_RIGHT); K(g.dpad.down, DM_BTN_DOWN);
     #undef K
@@ -480,7 +478,8 @@ static void pad_read(GCExtendedGamepad *g) {
     if (cp_poll()) return;   // the controller applet's prompt has the controllers (front_ctrl_support)
     if (m) merge_rumble_to(NULL);   // DM_PAD_MERGE: a button on this controller takes player 1's rumble back from a Switch 2 pad or Joy-Cons read from HID
     dm_haptics_apple_controller(p, g.controller);
-    int32_t st[4] = {pad_axis(g.leftThumbstick.xAxis.value), pad_axis(g.leftThumbstick.yAxis.value), pad_axis(g.rightThumbstick.xAxis.value), pad_axis(g.rightThumbstick.yAxis.value)};
+    float ry = dm_trigger_stick_y(g, &m, DM_BTN_ZL, DM_BTN_ZR);   // DM_TRIGGER_STICK: the analogue triggers on the right stick (pad_apple.h)
+    int32_t st[4] = {pad_axis(g.leftThumbstick.xAxis.value), pad_axis(g.leftThumbstick.yAxis.value), pad_axis(g.rightThumbstick.xAxis.value), pad_axis(ry)};
     if (g_pro_sticks && [g.controller.productCategory isEqualToString:@"Switch Pro Controller"] && !pad_gc_unread(g.controller)) {
         int nz[2] = {g.leftThumbstick.xAxis.value != 0.f || g.leftThumbstick.yAxis.value != 0.f,
                      g.rightThumbstick.xAxis.value != 0.f || g.rightThumbstick.yAxis.value != 0.f};
@@ -1051,9 +1050,10 @@ static void pads_start(void) {
 
 // Mouse as a single-point touchscreen (front.h dm_touch_set): left button down / drag = finger 0, release = lifted. The content view takes the clicks,
 // not a window-wide event monitor, so clicks on the title bar, the window buttons and the resize edges still reach AppKit.
-// The picture's width / height (front.h front_picture_shape; 16:9 until the first present), which the present fits into the view
-static _Atomic double g_picture_aspect = 16.0 / 9.0;
-void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = (double)w / h; }
+// Physical source dimensions stay independent of the effective camera ACK. A pending projection restoration still
+// maps the old ACK; zero ACK falls back to the actual source (including upstream's tall-screen picture).
+static _Atomic double g_source_aspect = 16.0 / 9.0;
+void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_source_aspect = (double)w / h; }
 @interface DmGameView : NSView @end
 @implementation DmGameView
 - (void)toggleStickMotion:(NSMenuItem *)sender {
@@ -1067,9 +1067,19 @@ void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = 
     NSPoint p = [self convertPoint:e.locationInWindow fromView:nil]; NSSize b = self.bounds.size;
     double w = b.width, h = b.height;
     if (w <= 0 || h <= 0) return;
-    double a = g_picture_aspect;   // the centered picture the present fits into the view (16:9, or a taller one under DM_SCREEN_ASPECT)
-    if (w / h > a) w = h * a; else h = w / a;
-    double x0 = (b.width - w) / 2, y0 = (b.height - h) / 2;
+    double a = dm_game_aspect();
+    if (!(a > 0) || !isfinite(a)) a = g_source_aspect;
+    if (!(a > 0) || !isfinite(a)) a = 16.0 / 9.0;
+    // Match the renderer's 1% near-match and pixel rounding, while keeping AppKit's bottom-left origin.
+    double x0 = 0, y0 = 0;
+    if (fabs((w / h) / a - 1) >= 0.01) {
+        double scale = self.window.backingScaleFactor; if (!(scale > 0)) scale = 1;
+        if (w / h > a) w = h * a; else h = w / a;
+        x0 = floor((b.width - w) * scale / 2) / scale;
+        double top = floor((b.height - h) * scale / 2) / scale;
+        w = round(w * scale) / scale; h = round(h * scale) / scale;
+        y0 = b.height - top - h;
+    }
     dm_touch t = {0, (float)fmin(fmax((p.x - x0) / w, 0), 0.999), (float)fmin(fmax(1 - (p.y - y0) / h, 0), 0.999)};   // The AppKit view origin is at bottom left, the touchscreen origin is at top left
     dm_touch_set(&t, 1); g_mouse_down = 1;
 }
@@ -1081,6 +1091,7 @@ void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = 
     l.contentsScale = self.window.backingScaleFactor;
     NSSize px = [self convertSizeToBacking:self.bounds.size]; if (px.width < 1 || px.height < 1 || CGSizeEqualToSize(l.drawableSize, px)) return;
     l.drawableSize = px; dm_fstep_settle(); LOG("front end: drawable %.0fx%.0f", px.width, px.height);
+    dm_game_aspect_drawable(px.width, px.height);
 }
 - (void)setFrameSize:(NSSize)s { [super setFrameSize:s]; [self fitDrawable]; }
 - (void)viewDidChangeBackingProperties { [super viewDidChangeBackingProperties]; [self fitDrawable]; }

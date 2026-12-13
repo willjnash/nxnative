@@ -119,6 +119,8 @@ typedef struct {
     int fstep_t120;            // the frame step stub takes its step in ticks of 1/120 s (the FRAME_STEP_120 capability: state +0x38 120, and 40 fps)
     int fstep_variable;        // the rewritten main consumes elapsed-time steps at the 60 fps target
     int movie_native_color_keys; // the movie SDK's MediaData uses the native buffer's colour index directly (MOVIE_NATIVE_COLOR_KEYS)
+    unsigned camera_aspect;   // CAMERA_ASPECT fixups capability: state +0x38 desired, +0x3c camera-writer acknowledgement
+    unsigned screen_aspect;   // SCREEN_ASPECT fixups capability: the rewriter installed stubs that follow a screen taller than 16:9 (state +0x48..+0x9c)
     int64_t patch_off;         // patch area relative to the base; negative = before the base (image too large, see patch_nso.py FAR), and size does not include it
     uint64_t image_size, file_image_len, patch_len;   // only with the patch area before the base: whole image (with bss and key page), length of the image part of the file, patch area length
     uint64_t back_off, back_len;   // a second patch area after the image (patch_nso.py TWO: a text longer than a B reaches), inside size; 0 = none
