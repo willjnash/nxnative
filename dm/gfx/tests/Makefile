@@ -320,6 +320,8 @@ t_timestamp: t_timestamp.c ../nvn/nvn_timestamp.h
 $(OBJ_DIR)/t/t_counter_clock.m.o: ../../host/dm.h
 t_counter_clock: $(OBJ_DIR)/t/t_counter_clock.m.o $(OBJ_DIR)/up2/host/hle_os.c.o $(MTL_T_NOHLE_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+t_aspect: t_aspect.c ../nvn/nvn_aspect.h
+	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -o $@ $<
 t_fstep: t_fstep.c ../nvn/nvn_fstep.h
 	clang -O1 -Wall -o $@ t_fstep.c
 t_thread_rt: t_thread_rt.c ../nvn/nvn_rt.h

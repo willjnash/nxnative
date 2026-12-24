@@ -986,12 +986,104 @@ def render_step(ctx):
     fs_put(skip_site, [B(skip_site, start)], 'scale apply block taken every frame when the host render scale is not 1.0')
 
 
+# The camera update's projection writes (1.9.0 main+0x10edae0, in the function at main+0x10eda5c): x19+0x10 is its
+# PerspectiveProjection (dirty +8, near / far +0x98 / +0x9c, aspect +0xb0), x21 the view rectangle.
+camera_aspect_words = (0xbd406e80, 0x39006276, 0xbd00aa60, 0xbd407280, 0x39006276,
+                       0xbd00ae60, 0x2d4806a0, 0x2d470ea2, 0x39006276, 0x1e233821,
+                       0x1e223800, 0x1e211800, 0xbd00c260)
+
+
+def locate_camera_aspect(module):
+    """The one function that writes the camera projection's near, far and aspect (width / height of its rectangle)."""
+    n, text, words = len(camera_aspect_words), module.text, camera_aspect_words
+    hits = [4 * i for i in range(len(text) - n + 1)
+            if text[i] == words[0] and text[i + 1] == words[1] and all(text[i + k] == words[k] for k in range(2, n))]
+    if len(hits) != 1:
+        raise MatchError(f'BotW camera aspect: found {len(hits)} projection writers (need 1)')
+    site = hits[0]
+    fn_start = _fn_of(sorted(module.functions), module.functions, site)
+    if fn_start is None:
+        raise MatchError('BotW camera aspect: the projection writer is in no known function')
+    fn = Function(module, fn_start, [])
+    first = (site - fn_start) // 4; end = first + n
+    # The stub takes the whole block and x8 / x9: nothing may branch into its middle, and both registers must be dead after it
+    for k, w in enumerate(int(x) for x in fn.words):
+        if w & 0x7c000000 == 0x14000000: d = _signed(w & 0x3ffffff, 26)
+        elif w & 0xff000010 == 0x54000000 or w & 0x7e000000 == 0x34000000: d = _signed((w >> 5) & 0x7ffff, 19)
+        elif w & 0x7e000000 == 0x36000000: d = _signed((w >> 5) & 0x3fff, 14)
+        else: continue
+        if first < k + d < end:
+            raise MatchError('BotW camera aspect: a branch enters the projection writes')
+    # After it only the epilogue runs: straight to a ret, where both are scratch
+    for op in fn._decoded()[end:]:
+        if op.mnemonic == 'ret':
+            break
+        if op.mnemonic in ('b', 'bl', 'br', 'blr') or op.mnemonic.startswith(('b.', 'cb', 'tb')) \
+                or {op.reg_name(r) for r in op.regs_access()[0]} & {'x8', 'w8', 'x9', 'w9'}:
+            raise MatchError('BotW camera aspect: x8 / x9 may be live after the projection writes')
+    else:
+        raise MatchError('BotW camera aspect: no ret after the projection writes')
+    return fn_start, {'site': site - fn_start}
+
+
+def camera_aspect(ctx):
+    # Adapted from MacNativeGames games/totk/runtime/game_patches_botw.c:
+    # https://github.com/ly05010419/MacNativeGames (MIT).
+    # Copyright (c) 2026 MacNativeGames contributors
+    #
+    # Permission is hereby granted, free of charge, to any person obtaining a copy
+    # of this software and associated documentation files (the "Software"), to deal
+    # in the Software without restriction, including without limitation the rights
+    # to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    # copies of the Software, and to permit persons to whom the Software is
+    # furnished to do so, subject to the following conditions:
+    #
+    # The above copyright notice and this permission notice shall be included in all
+    # copies or substantial portions of the Software.
+    #
+    # THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    # IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    # FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    # AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    # SOFTWARE.
+    #
+    # Replay all original dirty/near/far/rectangle operations, then replace only the aspect, each world frame.
+    # x8/x9 are dead here; NZCV and the other registers stay intact.
+    if not ctx.state:
+        return
+    original = camera_aspect_words
+    site = ctx.base + ctx.found['site']
+    ctx.site(site, struct.pack('<13I', *original).hex())
+    start = ctx.here()
+    for w in original[:-1]: ctx.emit(w)
+    ctx.emit(ADRP(8, ctx.here(), ctx.state))
+    for w in (0x91028108,   # add x8,x8,#0xa0      desired ratio, 0 = original
+              0x88dffd09,   # ldar w9,[x8]         acquire host's desired float bits
+              0x34000049,   # cbz w9,store (+2)    also acknowledges disabling
+              0x1e270120,   # fmov s0,w9
+              original[-1], # store: str s0,[x19,#0xc0]
+              0x91001108,   # add x8,x8,#4         effective acknowledgement +0xa4
+              0x889ffd09):  # stlr w9,[x8]         publish only after the aspect write
+        ctx.emit(w)
+    ctx.emit(B(ctx.here(), site + 4 * len(original)))
+    ctx.put(site, [B(site, start)] + [0xd503201f] * (len(original) - 1),
+            'camera aspect = host drawable ratio (state +0xa0; 0 = original), acknowledged at +0xa4')
+    ctx.capabilities.add('CAMERA_ASPECT')   # the launcher offers Widescreen, and the host publishes the drawable's ratio, only where this stub is installed
+
+
 MATCH_STUBS = {'main': [
     {'name': 'render scale',
      'locate': locate_render_scale,
      'anchor': 'references uking_dynamic_resolution_ratio',
      'stub': render_step,
      'reviewed': [{'apply': 0x19c, 'skip': 0x188, 'skip_target': 0x26c, 'orig': 0xf940ae88, 'scale_reg': 8}]},   # 1.9.0
+    {'name': 'camera aspect',
+     'locate': locate_camera_aspect,
+     'anchor': 'writes the camera projection near, far and aspect',
+     'stub': camera_aspect,
+     'reviewed': [{'site': 0x84}]},   # 1.9.0
 ]}
 
 # How general each patch is and could be (dm/tools/docs_patches.py "Binding", listed in docs/agents/game-patches.md): what, its binding now, the loosest it could have (goal),
@@ -1003,4 +1095,7 @@ BINDING = [
     {'what': 'render scale', 'now': 'game', 'goal': 'game', 'purpose': 'rendering',
      'why': "these stubs hook the game's dynamic-resolution apply block, anchored structurally on uking_dynamic_resolution_ratio",
      'checked': '1.9.0 matches both render-scale sites structurally (bit-exact with prior 1.9.0 fixed stubs); 1.0.0 fails closed; 0 false positives across 31 non-BotW local Switch mains (also matches BotW Switch 2 Edition)'},
+    {'what': 'camera aspect (widescreen)', 'now': 'game', 'goal': 'game', 'purpose': 'rendering',
+     'why': "the game's camera update and projection-object layout; publishing the drawable's ratio and presenting it are general host behaviour",
+     'checked': '1.9.0 matches one projection writer (all 13 words, no branch into them, x8 / x9 dead); a build without exactly one such writer fails closed'},
 ]
